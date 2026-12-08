@@ -28,4 +28,4 @@ jobs:
 
       - name: Typecheck resources with TypeScript
         if: matrix.node-version == '24' && matrix.os == 'ubuntu-latest'
-        run: npx -y typescript tsc --noEmit
+        run: npx -y --package=typescript@5 tsc --noEmit

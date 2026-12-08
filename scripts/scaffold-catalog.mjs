@@ -1,32 +1,34 @@
 #!/usr/bin/env node
-import { execSync } from "node:child_process";
+/**
+ * 仓库资产侦察与测试目录三件套初始化 CLI。
+ * 特性：
+ * - --json 仅执行只读侦察并输出结构化资产画像
+ * - 默认 --mode minimal 仅生成 TEST-CATALOG.md 与 MANUAL-QA-SIGNOFF.md，按需 --mode full 才生成缺陷台账
+ * - 自动生成的 T0 命令绝不混入全量 E2E，改为调用 select-tests.mjs 定向选测
+ */
+
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { detectRepoAssets } from "./lib/repo-detect.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(__dirname, "..");
 const templatesDir = path.join(skillRoot, "templates");
 
-const IGNORED_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "target",
-  ".next",
-  ".nuxt",
-  ".venv",
-  "venv",
-  "__pycache__",
-  ".cache",
-  "coverage",
-  "playwright-report",
-  "test-results"
-]);
-
+/**
+ * 解析命令行参数
+ * @param {string[]} argv CLI 参数列表
+ */
 function parseArgs(argv) {
-  const args = { repo: process.cwd(), out: null, name: null, force: false, json: false };
+  const args = {
+    repo: process.cwd(),
+    out: null,
+    name: null,
+    mode: "minimal",
+    force: false,
+    json: false
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === "--force") args.force = true;
@@ -37,9 +39,11 @@ function parseArgs(argv) {
     else if (token.startsWith("--out=")) args.out = token.slice("--out=".length);
     else if (token === "--name" && argv[i + 1]) args.name = argv[++i];
     else if (token.startsWith("--name=")) args.name = token.slice("--name=".length);
+    else if (token === "--mode" && argv[i + 1]) args.mode = argv[++i];
+    else if (token.startsWith("--mode=")) args.mode = token.slice("--mode=".length);
     else if (token === "-h" || token === "--help") {
       console.log(
-        "Usage: node scaffold-catalog.mjs --repo <repoDir> [--out <outDir>] [--name <projectName>] [--force] [--json]"
+        "Usage: node scaffold-catalog.mjs --repo <repoDir> [--out <outDir>] [--name <projectName>] [--mode minimal|full] [--force] [--json]"
       );
       process.exit(0);
     } else {
@@ -47,173 +51,53 @@ function parseArgs(argv) {
       process.exit(1);
     }
   }
+  if (!["minimal", "full"].includes(args.mode)) {
+    console.error(`Invalid --mode "${args.mode}". Expected "minimal" or "full".`);
+    process.exit(1);
+  }
   args.repo = path.resolve(args.repo);
   args.out = path.resolve(args.out || path.join(args.repo, "docs", "testing"));
   return args;
 }
 
-function tryExec(cmd, cwd) {
-  try {
-    return execSync(cmd, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch {
-    return "";
-  }
-}
+/**
+ * 依据项目真实技术栈拼装 T0/T1/T2 门禁命令（严禁把全量 E2E 塞进 T0）
+ * @param {ReturnType<typeof detectRepoAssets>} recon 仓库画像
+ * @returns {{ t0: string, t1: string, t2: string }} 分级命令摘要
+ */
+function buildCommandSummaries(recon) {
+  const { commands, packageManager } = recon;
+  const fallbackUnit = packageManager === "npm" ? "npm test" : `${packageManager} test`;
 
-function readJsonSafe(filePath) {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
-  } catch {
-    return null;
-  }
-}
+  // T0：仅包含快速静态检查 + 定向选测（若有定向单测命令可再拼入）
+  const t0Parts = [
+    commands.l0Static[0],
+    `node "<skill-dir>/scripts/select-tests.mjs" --repo . --tier T0`
+  ].filter(Boolean);
+  const t0 = t0Parts.join(" && ");
 
-function walkFiles(rootDir, maxFiles = 3000) {
-  const results = [];
-  const stack = [rootDir];
-  while (stack.length > 0 && results.length < maxFiles) {
-    const dir = stack.pop();
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(abs);
-      } else if (entry.isFile()) {
-        results.push(path.relative(rootDir, abs).replace(/\\/g, "/"));
-        if (results.length >= maxFiles) break;
-      }
-    }
-  }
-  results.sort();
-  return results;
-}
+  // T1：全量 L0 + 全量 L1/L2 + 构建/Smoke + 变动域关联 E2E
+  const t1Parts = [
+    ...commands.l0Static.slice(0, 2),
+    ...(commands.l1l2Unit.length > 0 ? commands.l1l2Unit.slice(0, 2) : [fallbackUnit]),
+    ...commands.smokeBuild.slice(0, 2),
+    `node "<skill-dir>/scripts/select-tests.mjs" --repo . --tier T1`
+  ].filter(Boolean);
+  const t1 = t1Parts.join(" && ");
 
-function detectRepoAssets(repoDir, customName) {
-  if (!fs.existsSync(repoDir)) {
-    throw new Error(`Target repo directory does not exist: ${repoDir}`);
-  }
-  const files = walkFiles(repoDir);
-  const pkgFiles = files.filter((f) => path.posix.basename(f) === "package.json");
-  const cargoFiles = files.filter((f) => path.posix.basename(f) === "Cargo.toml");
-  const pyProjects = files.filter((f) => path.posix.basename(f) === "pyproject.toml");
-  const goMods = files.filter((f) => path.posix.basename(f) === "go.mod");
-  const workflows = files.filter((f) => /^\.github\/workflows\/.+\.ya?ml$/i.test(f));
-
-  const rootPkg = fs.existsSync(path.join(repoDir, "package.json"))
-    ? readJsonSafe(path.join(repoDir, "package.json"))
-    : null;
-
-  const projectName = customName || rootPkg?.name || path.basename(repoDir);
-  const gitBranch = tryExec("git rev-parse --abbrev-ref HEAD", repoDir) || "unknown";
-  const gitSha = tryExec("git rev-parse --short HEAD", repoDir) || "unknown";
-  const pkgVersion = rootPkg?.version ? `v${rootPkg.version}` : "unversioned";
-
-  const stacks = new Set();
-  const commands = { l0Static: [], l1l2Unit: [], l3E2e: [], smokeBuild: [] };
-
-  for (const relPkg of pkgFiles) {
-    const pkg = readJsonSafe(path.join(repoDir, relPkg));
-    if (!pkg) continue;
-    const prefixDir = path.posix.dirname(relPkg);
-    const prefixCmd = prefixDir === "." ? "npm" : `npm --prefix ${prefixDir}`;
-    const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
-    if (allDeps.electron) stacks.add("Electron Desktop");
-    if (allDeps["@playwright/test"] || allDeps.playwright) stacks.add("Playwright E2E");
-    if (allDeps.react || allDeps.next || allDeps.vue || allDeps.vite) stacks.add("Frontend Web UI");
-    if (allDeps.typescript) stacks.add("TypeScript");
-    if (allDeps.vitest) stacks.add("Vitest");
-    if (allDeps.jest) stacks.add("Jest");
-    if (prefixDir === "." && Object.keys(allDeps).length > 0) stacks.add("Node.js");
-
-    const scripts = pkg.scripts || {};
-    for (const [k, v] of Object.entries(scripts)) {
-      const cmdStr = `${prefixCmd} ${k === "test" ? "test" : `run ${k}`}`;
-      const lower = `${k} ${v}`.toLowerCase();
-      if (/e2e|playwright|cypress/.test(lower)) {
-        commands.l3E2e.push(cmdStr);
-      } else if (/smoke|build|pack/.test(k.toLowerCase())) {
-        commands.smokeBuild.push(cmdStr);
-      } else if (/check|lint|typecheck|format|fmt/.test(k.toLowerCase())) {
-        commands.l0Static.push(cmdStr);
-      } else if (/^test(:|$|-)|bench|eval/.test(k.toLowerCase())) {
-        commands.l1l2Unit.push(cmdStr);
-      }
-    }
-  }
-
-  for (const relCargo of cargoFiles) {
-    stacks.add("Rust (Cargo)");
-    const mf = relCargo === "Cargo.toml" ? "" : ` --manifest-path ${relCargo}`;
-    commands.l0Static.push(`cargo fmt${mf} -- --check`);
-    commands.l0Static.push(`cargo clippy${mf} --all-targets -- -D warnings`);
-    commands.l1l2Unit.push(`cargo test${mf}`);
-    commands.smokeBuild.push(`cargo build --release${mf}`);
-  }
-
-  if (pyProjects.length > 0 || files.some((f) => /^test_.*\.py$|_test\.py$/i.test(path.posix.basename(f)))) {
-    stacks.add("Python");
-    commands.l1l2Unit.push("pytest");
-  }
-  if (goMods.length > 0) {
-    stacks.add("Go");
-    commands.l1l2Unit.push("go test ./...");
-  }
-  if (files.some((f) => path.posix.basename(f) === "Dockerfile")) {
-    stacks.add("Docker");
-  }
-
-  const staticScripts = files.filter((f) => /^scripts\/check-.*\.(mjs|js|ts|sh|ps1)$/i.test(f));
-  const e2eSpecs = files.filter(
-    (f) => /\.spec\.(ts|tsx|js|jsx|mjs)$/i.test(f) || (/(^|\/)e2e\//i.test(f) && /\.(ts|js|mjs|py)$/i.test(f))
-  );
-  const unitTests = files.filter(
-    (f) =>
-      !e2eSpecs.includes(f) &&
-      (/\.(test)\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(f) ||
-        /(^|\/)(test_[^/]+\.py|[^/]+_test\.(py|go))$/i.test(f))
-  );
-
-  return {
-    projectName,
-    repoDir: repoDir.replace(/\\/g, "/"),
-    version: `${pkgVersion} (${gitBranch} @ ${gitSha})`,
-    date: new Date().toISOString().slice(0, 10),
-    stacks: [...stacks],
-    workflows,
-    commands: {
-      l0Static: [...new Set(commands.l0Static)],
-      l1l2Unit: [...new Set(commands.l1l2Unit)],
-      l3E2e: [...new Set(commands.l3E2e)],
-      smokeBuild: [...new Set(commands.smokeBuild)]
-    },
-    assets: {
-      totalScannedFiles: files.length,
-      staticScripts,
-      unitTests,
-      e2eSpecs
-    }
-  };
-}
-
-function buildCommandSummaries(commands) {
-  const t0 =
-    [commands.l0Static[0], commands.l1l2Unit[0], commands.l3E2e[0]].filter(Boolean).join(" && ") ||
-    "npm run lint && npm test";
-  const t1 =
-    [...commands.l0Static.slice(0, 2), ...commands.l1l2Unit.slice(0, 2), ...commands.smokeBuild.slice(0, 2)]
-      .filter(Boolean)
-      .join(" && ") || "npm test && npm run build";
+  // T2：全套确定性 E2E + 全量单元 + Live/性能/目视审图
   const t2 =
-    [...commands.l3E2e, ...commands.l1l2Unit].filter(Boolean).join(" && ") || "运行全量 E2E、Live 轨道与白盒审计";
+    [...commands.l3E2e, ...commands.l1l2Unit].filter(Boolean).join(" && ") ||
+    "运行全量 E2E、Live 轨道、性能基准与人工目视审图";
+
   return { t0, t1, t2 };
 }
 
+/**
+ * 生成存量测试资产自动盘点章节
+ * @param {ReturnType<typeof detectRepoAssets>} recon 仓库画像
+ * @returns {string} Markdown 章节文本
+ */
 function formatAssetInventorySection(recon) {
   const capList = (items, limit = 40) => {
     if (items.length === 0) return "_未检测到现有文件（待按目录补齐）_";
@@ -230,7 +114,8 @@ function formatAssetInventorySection(recon) {
     "",
     "## 6. 存量测试资产自动盘点（由 scaffold-catalog 自动扫描）",
     "",
-    `- **扫描技术栈**：${recon.stacks.join(" · ") || "通用工程"}`,
+    `- **扫描方式**：\`${recon.fileEnumerationMode}\`（共扫描 ${recon.assets.totalScannedFiles} 个有效文件）`,
+    `- **包管理器**：\`${recon.packageManager}\` · **扫描技术栈**：${recon.stacks.join(" · ") || "通用工程"}`,
     `- **CI 工作流**：${recon.workflows.map((w) => `\`${w}\``).join("、") || "无"}`,
     `- **静态检查脚本（${recon.assets.staticScripts.length} 个）**：`,
     capList(recon.assets.staticScripts, 20),
@@ -242,34 +127,52 @@ function formatAssetInventorySection(recon) {
   ].join("\n");
 }
 
+/**
+ * 渲染主测试目录模板
+ */
 function renderCatalog(template, recon) {
-  const cmds = buildCommandSummaries(recon.commands);
+  const cmds = buildCommandSummaries(recon);
   const scopeText = recon.stacks.join(" + ") || "应用全栈";
   const rendered = template
-    .replaceAll("`<项目名称>`", `\`${recon.projectName}\``)
-    .replaceAll("`<vX.Y.Z / commit-sha>`", `\`${recon.version}\``)
-    .replaceAll("`<YYYY-MM-DD>`", `\`${recon.date}\``)
-    .replaceAll("`<前端 / 桌面端 / 后端 API / Native / CLI / AI Agent / 外部集成>`", scopeText)
-    .replaceAll("`<静态检查命令> && <模块单测> && <定向 1-2 个 E2E Spec>`", `\`${cmds.t0}\``)
-    .replaceAll("`<全套静态棘轮> && <全量单元/集成> && <Smoke> && <变动域 E2E>`", `\`${cmds.t1}\``)
-    .replaceAll("`<全量确定性 E2E> && <Live 真实轨道> && <性能基准> && <目视审图>`", `\`${cmds.t2}\``);
+    .replaceAll("{{TODO:项目名称}}", `\`${recon.projectName}\``)
+    .replaceAll("{{TODO:基线版本}}", `\`${recon.version}\``)
+    .replaceAll("{{TODO:日期}}", `\`${recon.date}\``)
+    .replaceAll("{{TODO:覆盖范围}}", scopeText)
+    .replaceAll("{{TODO:T0命令}}", `\`${cmds.t0}\``)
+    .replaceAll("{{TODO:T1命令}}", `\`${cmds.t1}\``)
+    .replaceAll("{{TODO:T2命令}}", `\`${cmds.t2}\``);
   return `${rendered.trimEnd()}\n${formatAssetInventorySection(recon)}`;
 }
 
+/**
+ * 渲染人工手操签核单模板（修复版本号渲染留白与非 GUI 项目提示）
+ */
 function renderSignoff(template, recon) {
+  const versionLabel = recon.pkgVersion !== "unversioned" ? recon.pkgVersion : recon.version;
+  const guiHint = recon.hasGuiStack
+    ? "检测到前端/桌面 GUI 栈，请按实际平台逐项核查以下人工盲区。"
+    : "当前仓库未检测到 GUI/桌面界面栈：非适用界面项（如微交互、IME、多屏 DPI、截图审图）请直接勾选 `[x] N/A` 并注明“非 GUI 项目”。";
+
   return template
-    .replaceAll("`<项目名称>`", `\`${recon.projectName}\``)
-    .replaceAll("`<vX.Y.Z>`", "")
-    .replaceAll("`<YYYY-MM-DD>`", `\`${recon.date}\``)
-    .replaceAll("`<Artifact / SHA>`", `\`${recon.version}\``);
+    .replaceAll("{{TODO:项目名称}}", `\`${recon.projectName}\``)
+    .replaceAll("{{TODO:版本号}}", `\`${versionLabel}\``)
+    .replaceAll("{{TODO:日期}}", `\`${recon.date}\``)
+    .replaceAll("{{TODO:Artifact或SHA}}", `\`${recon.version}\``)
+    .replaceAll("{{TODO:适用性提示}}", guiHint);
 }
 
+/**
+ * 渲染实证缺陷台账模板
+ */
 function renderLedger(template, recon) {
   return template
-    .replaceAll("`<项目名称>`", `\`${recon.projectName}\``)
-    .replaceAll("`<分支 / Commit SHA>`", `\`${recon.version}\``);
+    .replaceAll("{{TODO:项目名称}}", `\`${recon.projectName}\``)
+    .replaceAll("{{TODO:分支或CommitSHA}}", `\`${recon.version}\``);
 }
 
+/**
+ * 带覆盖保护的文件写入
+ */
 function writeWithGuard(targetPath, content, force) {
   if (fs.existsSync(targetPath) && !force) {
     return "skipped";
@@ -287,27 +190,38 @@ function main() {
     return;
   }
 
-  const catalogTpl = fs.readFileSync(path.join(templatesDir, "master-test-catalog.template.md"), "utf8");
-  const signoffTpl = fs.readFileSync(path.join(templatesDir, "manual-qa-signoff.template.md"), "utf8");
-  const ledgerTpl = fs.readFileSync(path.join(templatesDir, "bug-audit-ledger.template.md"), "utf8");
+  const catalogTpl = fs.readFileSync(
+    path.join(templatesDir, "master-test-catalog.template.md"),
+    "utf8"
+  );
+  const signoffTpl = fs.readFileSync(
+    path.join(templatesDir, "manual-qa-signoff.template.md"),
+    "utf8"
+  );
 
   const targets = [
     ["TEST-CATALOG.md", renderCatalog(catalogTpl, recon)],
-    ["MANUAL-QA-SIGNOFF.md", renderSignoff(signoffTpl, recon)],
-    ["BUG-AUDIT-LEDGER.md", renderLedger(ledgerTpl, recon)]
+    ["MANUAL-QA-SIGNOFF.md", renderSignoff(signoffTpl, recon)]
   ];
 
-  const report = { outDir: args.out.replace(/\\/g, "/"), files: {} };
+  if (args.mode === "full") {
+    const ledgerTpl = fs.readFileSync(
+      path.join(templatesDir, "bug-audit-ledger.template.md"),
+      "utf8"
+    );
+    targets.push(["BUG-AUDIT-LEDGER.md", renderLedger(ledgerTpl, recon)]);
+  }
+
+  const report = { outDir: args.out.replace(/\\/g, "/"), mode: args.mode, files: {} };
   for (const [fileName, content] of targets) {
-    const status = writeWithGuard(path.join(args.out, fileName), content, args.force);
-    report.files[fileName] = status;
+    report.files[fileName] = writeWithGuard(path.join(args.out, fileName), content, args.force);
   }
 
   console.log(
-    `[scaffold-catalog] project=${recon.projectName} (${recon.version}), stacks=[${recon.stacks.join(", ")}]`
+    `[scaffold-catalog] project=${recon.projectName} (${recon.version}), pm=${recon.packageManager}, mode=${args.mode}, stacks=[${recon.stacks.join(", ")}]`
   );
   console.log(
-    `[scaffold-catalog] discovered static=${recon.assets.staticScripts.length}, unit=${recon.assets.unitTests.length}, e2e=${recon.assets.e2eSpecs.length}`
+    `[scaffold-catalog] discovered (${recon.fileEnumerationMode}) static=${recon.assets.staticScripts.length}, unit=${recon.assets.unitTests.length}, e2e=${recon.assets.e2eSpecs.length}`
   );
   for (const [name, st] of Object.entries(report.files)) {
     console.log(`  - ${path.join(args.out, name)} -> ${st.toUpperCase()}`);

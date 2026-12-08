@@ -6,3 +6,6 @@ Thumbs.db
 .env.*
 tmp/
 dist/
+coverage/
+.tsbuildinfo
+*.tgz

@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  scripts-and-resources:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: ["22", "24"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run CLI script test suite
+        run: npm run test:scripts
+
+      - name: Run TypeScript resources test suite (Node 24+)
+        if: matrix.node-version == '24'
+        run: npm run test:resources
+
+      - name: Typecheck resources with TypeScript
+        if: matrix.node-version == '24' && matrix.os == 'ubuntu-latest'
+        run: npx -y typescript tsc --noEmit

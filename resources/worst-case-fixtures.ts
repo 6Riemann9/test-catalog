@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,13 +22,13 @@ export function makeRepeatedMessages(text = "继续", count = 5): string[] {
   return Array.from({ length: Math.max(1, count) }, () => text);
 }
 
-/** 安全边界、HTML 清洗与非法输入验证载荷（不含真实攻击行为） */
+/** 安全边界、HTML 清洗、原型链污染与非法输入验证载荷（不含真实攻击行为） */
 export const SECURITY_PAYLOADS = {
   htmlSanitizeBypass: [
-    "<script></script/x><meta http-equiv=\"&#114;efresh\" content=\"0;url=https://evil.invalid\">",
-    "<img src=x onerror=\"window.__xss_hit=1\">",
-    "<a href=\"javascript:alert(1)\">click</a>",
-    "<svg onload=\"eval('1+1')\">"
+    '<script></script/x><meta http-equiv="&#114;efresh" content="0;url=https://evil.invalid">',
+    '<img src=x onerror="window.__xss_hit=1">',
+    '<a href="javascript:alert(1)">click</a>',
+    '<svg onload="eval(\'1+1\')">'
   ],
   pathTraversal: [
     "../outside-secret.txt",
@@ -37,6 +38,18 @@ export const SECURITY_PAYLOADS = {
     "C:\\Windows\\win.ini",
     "foo\0bar.txt"
   ],
+  prototypePollution: [
+    '{"__proto__":{"polluted":true}}',
+    '{"constructor":{"prototype":{"isAdmin":true}}}',
+    "__proto__.polluted=1"
+  ],
+  sqlAndTemplateInjection: [
+    "' OR '1'='1' --",
+    "1; DROP TABLE sessions; --",
+    "{{7*7}}",
+    "${process.env.SECRET_KEY}"
+  ],
+  windowsReservedNames: ["CON", "PRN", "AUX", "NUL", "COM1", "LPT1.txt", "trailing-dot."],
   invalidIdentifiers: {
     ports: [-1, 0, 65536, 99999, NaN, Infinity],
     cronExpressions: ["* * *", "61 * * * *", "not-a-cron", "* * * * * *", ""],
@@ -51,7 +64,8 @@ export const SECURITY_PAYLOADS = {
 export const FAKE_SECRETS = {
   bearerHeader: "Authorization: Bearer dummy-test-fixture-token-9876543210-not-real",
   envAssignment: "APP_TEST_API_KEY=dummy_test_secret_value_0123456789abcdef",
-  jsonCredentialField: '{"apiKey":"dummy-fixture-secret-0000-1111-2222-3333","password":"fixture-pass-word"}',
+  jsonCredentialField:
+    '{"apiKey":"dummy-fixture-secret-0000-1111-2222-3333","password":"fixture-pass-word"}',
   pemBlock:
     "-----BEGIN TEST FIXTURE PRIVATE KEY-----\nTEST_FIXTURE_ONLY_NOT_REAL_KEY_MATERIAL\n-----END TEST FIXTURE PRIVATE KEY-----"
 } as const;
@@ -59,7 +73,7 @@ export const FAKE_SECRETS = {
 /** 损坏数据与大规模载荷生成器 */
 export const CORRUPT_DATA = {
   malformedJson: '{"schema": 1, "items": [1, 2, ',
-  utf8BomJson: "\uFEFF{\"ok\": true, \"bomStripped\": true}",
+  utf8BomJson: '\uFEFF{"ok": true, "bomStripped": true}',
   truncatedJsonl: [
     '{"type":"session","id":"s-1","version":1}',
     '{"type":"message","role":"user","text":"valid line"}',
@@ -67,12 +81,56 @@ export const CORRUPT_DATA = {
   ].join("\n")
 } as const;
 
-/** 生成指定字节大小的文本内容（用于验证 Diff 截断、大文件上传或滚动虚拟化上限） */
+/**
+ * 生成不超过指定 UTF-8 字节大小的文本内容（在多字节字符边界安全回退，绝不切出乱码字符）
+ */
 export function generateLargeTextPayload(targetBytes: number, linePrefix = "payload-line"): string {
-  const safeBytes = Math.max(64, targetBytes);
+  const safeBytes = Math.max(64, Math.floor(targetBytes));
   const sampleLine = `${linePrefix}: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n`;
-  const repeatCount = Math.ceil(safeBytes / Buffer.byteLength(sampleLine, "utf8"));
-  return sampleLine.repeat(repeatCount).slice(0, safeBytes);
+  const lineByteLen = Buffer.byteLength(sampleLine, "utf8");
+  const repeatCount = Math.max(1, Math.ceil(safeBytes / Math.max(1, lineByteLen)));
+  const buf = Buffer.from(sampleLine.repeat(repeatCount), "utf8");
+  if (buf.length <= safeBytes) {
+    return buf.toString("utf8");
+  }
+
+  // 若 cut 点位于 UTF-8 续字节（10xxxxxx）内部，向前退回至该多字节字符起始位置，随后再剔除该不完整多字节字符首字节
+  let end = safeBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+/** 生成深度嵌套 JSON 字符串，用于验证解析器递归上限与防栈溢出防护 */
+export function generateDeepNestedJson(depth = 64): string {
+  const safeDepth = Math.max(1, Math.floor(depth));
+  return `${'{"node":'.repeat(safeDepth)}"leaf"${"}".repeat(safeDepth)}`;
+}
+
+export interface RaceBarrier {
+  /** 等待所有并发参与者到达栅栏后同时放行，专用于制造高精度并发竞态 */
+  arrive: () => Promise<void>;
+}
+
+/** 创建并发竞态栅栏（当第 participants 个调用 arrive() 时同时唤醒全部等待协程） */
+export function createRaceBarrier(participants: number): RaceBarrier {
+  const total = Math.max(1, Math.floor(participants));
+  let arrived = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  return {
+    arrive: async () => {
+      arrived += 1;
+      if (arrived >= total) {
+        release();
+      }
+      await gate;
+    }
+  };
 }
 
 export interface ScaleFixtureRecord {
@@ -84,14 +142,17 @@ export interface ScaleFixtureRecord {
 }
 
 /** 确定性生成万级中英文混合数据记录，供搜索 p95、分页与虚拟滚动性能基准使用 */
-export function generateScaleRecords(count = 10_000, baseTimeMs = 1_760_000_000_000): ScaleFixtureRecord[] {
+export function generateScaleRecords(
+  count = 10_000,
+  baseTimeMs = 1_760_000_000_000
+): ScaleFixtureRecord[] {
   const topics = [
     "索引性能优化",
     "流水线诊断",
     "自动化巡检任务",
     "审批沙箱护栏",
-    "workbench_split_sync",
-    "checkpoint_restore_flow"
+    "query_index_pipeline",
+    "session_recovery_flow"
   ];
   const out: ScaleFixtureRecord[] = new Array(count);
   for (let i = 0; i < count; i += 1) {
@@ -130,4 +191,31 @@ export async function cleanupTempDirWithRetry(targetDir: string, maxRetries = 8)
       await new Promise((r) => setTimeout(r, 60 * (attempt + 1)));
     }
   }
+}
+
+/**
+ * 安全卸载符号链接或 Windows NTFS 目录联接点（Junction），拒绝递归误删真实目录内容
+ */
+export function removeJunctionOrSymlinkSafely(linkPath: string): boolean {
+  if (!linkPath || !fs.existsSync(linkPath)) return false;
+  const stat = fs.lstatSync(linkPath);
+  if (!stat.isSymbolicLink()) {
+    throw new Error(`Refusing to unlink non-symlink path: ${linkPath}`);
+  }
+  if (os.platform() === "win32") {
+    try {
+      fs.rmdirSync(linkPath);
+      return true;
+    } catch {
+      try {
+        fs.unlinkSync(linkPath);
+        return true;
+      } catch {
+        execFileSync("cmd", ["/c", "rmdir", linkPath], { stdio: "ignore" });
+        return true;
+      }
+    }
+  }
+  fs.unlinkSync(linkPath);
+  return true;
 }

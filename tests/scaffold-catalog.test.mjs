@@ -1,0 +1,78 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const skillRoot = path.resolve(__dirname, "..");
+const scaffoldBin = path.join(skillRoot, "scripts", "scaffold-catalog.mjs");
+
+test("scaffold-catalog.mjs 支持 --json、minimal/full 模式，且正确渲染版本号与 T0 命令", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-scaffold-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmp, "package.json"),
+      JSON.stringify({
+        name: "demo-web-app",
+        version: "1.2.3",
+        scripts: {
+          lint: "eslint .",
+          test: "vitest run",
+          "test:e2e": "playwright test"
+        },
+        devDependencies: {
+          "@playwright/test": "^1.50.0",
+          vitest: "^3.0.0"
+        }
+      })
+    );
+    fs.writeFileSync(path.join(tmp, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+
+    // 1. --json 只读不写盘
+    const jsonOut = execFileSync("node", [scaffoldBin, "--repo", tmp, "--json"], {
+      encoding: "utf8"
+    });
+    const parsed = JSON.parse(jsonOut);
+    assert.equal(parsed.packageManager, "pnpm");
+    assert.equal(parsed.pkgVersion, "v1.2.3");
+    assert.equal(fs.existsSync(path.join(tmp, "docs")), false);
+
+    // 2. 默认 minimal 模式：只生目录与签核单，不产生空缺陷台账
+    const minOutDir = path.join(tmp, "docs", "testing");
+    execFileSync("node", [scaffoldBin, "--repo", tmp, "--out", minOutDir], { encoding: "utf8" });
+    assert.equal(fs.existsSync(path.join(minOutDir, "TEST-CATALOG.md")), true);
+    assert.equal(fs.existsSync(path.join(minOutDir, "MANUAL-QA-SIGNOFF.md")), true);
+    assert.equal(fs.existsSync(path.join(minOutDir, "BUG-AUDIT-LEDGER.md")), false);
+
+    const catalogMd = fs.readFileSync(path.join(minOutDir, "TEST-CATALOG.md"), "utf8");
+    const t0Line = catalogMd.split(/\r?\n/).find((l) => l.includes("**`T0`")) || "";
+    assert.equal(t0Line.includes("select-tests.mjs"), true);
+    assert.equal(t0Line.includes("test:e2e"), false);
+
+    const signoffMd = fs.readFileSync(path.join(minOutDir, "MANUAL-QA-SIGNOFF.md"), "utf8");
+    const heading = signoffMd.split(/\r?\n/)[0];
+    assert.equal(heading.includes("`v1.2.3`"), true);
+    assert.equal(/\s{2,}/.test(heading), false);
+
+    // 3. 覆盖保护：无 --force 不覆盖已有定制文本，full 模式补生台账
+    fs.writeFileSync(path.join(minOutDir, "TEST-CATALOG.md"), "# KEEP_ME\n");
+    execFileSync("node", [scaffoldBin, "--repo", tmp, "--out", minOutDir, "--mode", "full"], {
+      encoding: "utf8"
+    });
+    assert.equal(fs.readFileSync(path.join(minOutDir, "TEST-CATALOG.md"), "utf8"), "# KEEP_ME\n");
+    assert.equal(fs.existsSync(path.join(minOutDir, "BUG-AUDIT-LEDGER.md")), true);
+
+    // 4. --force 覆盖
+    execFileSync(
+      "node",
+      [scaffoldBin, "--repo", tmp, "--out", minOutDir, "--force"],
+      { encoding: "utf8" }
+    );
+    assert.notEqual(fs.readFileSync(path.join(minOutDir, "TEST-CATALOG.md"), "utf8"), "# KEEP_ME\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

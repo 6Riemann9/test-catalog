@@ -2,9 +2,9 @@
 /**
  * 仓库资产侦察与测试目录三件套初始化 CLI。
  * 特性：
- * - --json 仅执行只读侦察并输出结构化资产画像
- * - 默认 --mode minimal 仅生成 TEST-CATALOG.md 与 MANUAL-QA-SIGNOFF.md，按需 --mode full 才生成缺陷台账
- * - 自动生成的 T0 命令绝不混入全量 E2E，改为调用 select-tests.mjs 定向选测
+ * - --json 只读侦察；默认 --mode minimal 仅生目录与签核单，--mode full 附带缺陷台账
+ * - 写入目标仓 TEST-CATALOG.md §1.4 的 T0/T1 命令均为可直接独立执行的原生命令，不留字面量 <skill-dir> 假命令
+ * - CLI 参数防紧邻选项误吞
  */
 
 import fs from "node:fs";
@@ -16,10 +16,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(__dirname, "..");
 const templatesDir = path.join(skillRoot, "templates");
 
-/**
- * 解析命令行参数
- * @param {string[]} argv CLI 参数列表
- */
+function readFlagValue(argv, index, flagName) {
+  const next = argv[index + 1];
+  if (!next || next.startsWith("-")) {
+    console.error(`Missing or invalid value for ${flagName} (got "${next || ""}")`);
+    process.exit(1);
+  }
+  return next;
+}
+
 function parseArgs(argv) {
   const args = {
     repo: process.cwd(),
@@ -33,14 +38,22 @@ function parseArgs(argv) {
     const token = argv[i];
     if (token === "--force") args.force = true;
     else if (token === "--json") args.json = true;
-    else if (token === "--repo" && argv[i + 1]) args.repo = argv[++i];
-    else if (token.startsWith("--repo=")) args.repo = token.slice("--repo=".length);
-    else if (token === "--out" && argv[i + 1]) args.out = argv[++i];
-    else if (token.startsWith("--out=")) args.out = token.slice("--out=".length);
-    else if (token === "--name" && argv[i + 1]) args.name = argv[++i];
-    else if (token.startsWith("--name=")) args.name = token.slice("--name=".length);
-    else if (token === "--mode" && argv[i + 1]) args.mode = argv[++i];
-    else if (token.startsWith("--mode=")) args.mode = token.slice("--mode=".length);
+    else if (token === "--repo") {
+      args.repo = readFlagValue(argv, i, "--repo");
+      i += 1;
+    } else if (token.startsWith("--repo=")) args.repo = token.slice("--repo=".length);
+    else if (token === "--out") {
+      args.out = readFlagValue(argv, i, "--out");
+      i += 1;
+    } else if (token.startsWith("--out=")) args.out = token.slice("--out=".length);
+    else if (token === "--name") {
+      args.name = readFlagValue(argv, i, "--name");
+      i += 1;
+    } else if (token.startsWith("--name=")) args.name = token.slice("--name=".length);
+    else if (token === "--mode") {
+      args.mode = readFlagValue(argv, i, "--mode");
+      i += 1;
+    } else if (token.startsWith("--mode=")) args.mode = token.slice("--mode=".length);
     else if (token === "-h" || token === "--help") {
       console.log(
         "Usage: node scaffold-catalog.mjs --repo <repoDir> [--out <outDir>] [--name <projectName>] [--mode minimal|full] [--force] [--json]"
@@ -60,32 +73,44 @@ function parseArgs(argv) {
   return args;
 }
 
+function quoteShellArg(arg) {
+  if (/^[A-Za-z0-9_./:-]+$/.test(arg)) return arg;
+  return `"${arg.replace(/"/g, '\\"')}"`;
+}
+
 /**
- * 依据项目真实技术栈拼装 T0/T1/T2 门禁命令（严禁把全量 E2E 塞进 T0）
- * @param {ReturnType<typeof detectRepoAssets>} recon 仓库画像
- * @returns {{ t0: string, t1: string, t2: string }} 分级命令摘要
+ * 基于真实栈构建目标仓可直接执行的 T0/T1/T2 门禁命令（绝不写入不可执行的字面量占位或全量 E2E）
  */
 function buildCommandSummaries(recon) {
-  const { commands, packageManager } = recon;
+  const { commands, packageManager, assets, jsRunners } = recon;
   const fallbackUnit = packageManager === "npm" ? "npm test" : `${packageManager} test`;
+  const pmExec =
+    packageManager === "pnpm" ? "pnpm exec" : packageManager === "bun" ? "bunx" : "npx";
 
-  // T0：仅包含快速静态检查 + 定向选测（若有定向单测命令可再拼入）
-  const t0Parts = [
-    commands.l0Static[0],
-    `node "<skill-dir>/scripts/select-tests.mjs" --repo . --tier T0`
-  ].filter(Boolean);
-  const t0 = t0Parts.join(" && ");
+  // T0：仅跑首条轻量静态检查 + 首个定向单测（安全加引号，兼容 .mts/.cts）
+  let singleUnitCmd = commands.l1l2Unit[0] || fallbackUnit;
+  if (assets.unitTests.length > 0) {
+    const first = assets.unitTests[0];
+    const qFirst = quoteShellArg(first);
+    if (first.endsWith(".py")) singleUnitCmd = `pytest ${qFirst}`;
+    else if (jsRunners.includes("vitest")) singleUnitCmd = `${pmExec} vitest run ${qFirst}`;
+    else if (jsRunners.includes("jest")) singleUnitCmd = `${pmExec} jest ${qFirst}`;
+    else if (/\.(?:mjs|cjs|mts|cts|js|ts)$/.test(first) && jsRunners.includes("node-test")) {
+      singleUnitCmd = `node --test ${qFirst}`;
+    }
+  }
 
-  // T1：全量 L0 + 全量 L1/L2 + 构建/Smoke + 变动域关联 E2E
+  const t0 = [commands.l0Static[0], singleUnitCmd].filter(Boolean).join(" && ");
+
+  // T1：全量 L0 + 全量 L1/L2 + Smoke 构建
   const t1Parts = [
     ...commands.l0Static.slice(0, 2),
     ...(commands.l1l2Unit.length > 0 ? commands.l1l2Unit.slice(0, 2) : [fallbackUnit]),
-    ...commands.smokeBuild.slice(0, 2),
-    `node "<skill-dir>/scripts/select-tests.mjs" --repo . --tier T1`
+    ...commands.smokeBuild.slice(0, 2)
   ].filter(Boolean);
   const t1 = t1Parts.join(" && ");
 
-  // T2：全套确定性 E2E + 全量单元 + Live/性能/目视审图
+  // T2：全套 E2E + 全量单元 + 人工审图
   const t2 =
     [...commands.l3E2e, ...commands.l1l2Unit].filter(Boolean).join(" && ") ||
     "运行全量 E2E、Live 轨道、性能基准与人工目视审图";
@@ -93,11 +118,6 @@ function buildCommandSummaries(recon) {
   return { t0, t1, t2 };
 }
 
-/**
- * 生成存量测试资产自动盘点章节
- * @param {ReturnType<typeof detectRepoAssets>} recon 仓库画像
- * @returns {string} Markdown 章节文本
- */
 function formatAssetInventorySection(recon) {
   const capList = (items, limit = 40) => {
     if (items.length === 0) return "_未检测到现有文件（待按目录补齐）_";
@@ -127,9 +147,6 @@ function formatAssetInventorySection(recon) {
   ].join("\n");
 }
 
-/**
- * 渲染主测试目录模板
- */
 function renderCatalog(template, recon) {
   const cmds = buildCommandSummaries(recon);
   const scopeText = recon.stacks.join(" + ") || "应用全栈";
@@ -144,9 +161,6 @@ function renderCatalog(template, recon) {
   return `${rendered.trimEnd()}\n${formatAssetInventorySection(recon)}`;
 }
 
-/**
- * 渲染人工手操签核单模板（修复版本号渲染留白与非 GUI 项目提示）
- */
 function renderSignoff(template, recon) {
   const versionLabel = recon.pkgVersion !== "unversioned" ? recon.pkgVersion : recon.version;
   const guiHint = recon.hasGuiStack
@@ -161,18 +175,12 @@ function renderSignoff(template, recon) {
     .replaceAll("{{TODO:适用性提示}}", guiHint);
 }
 
-/**
- * 渲染实证缺陷台账模板
- */
 function renderLedger(template, recon) {
   return template
     .replaceAll("{{TODO:项目名称}}", `\`${recon.projectName}\``)
     .replaceAll("{{TODO:分支或CommitSHA}}", `\`${recon.version}\``);
 }
 
-/**
- * 带覆盖保护的文件写入
- */
 function writeWithGuard(targetPath, content, force) {
   if (fs.existsSync(targetPath) && !force) {
     return "skipped";

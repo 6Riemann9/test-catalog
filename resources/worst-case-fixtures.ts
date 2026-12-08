@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -85,7 +84,10 @@ export const CORRUPT_DATA = {
  * 生成不超过指定 UTF-8 字节大小的文本内容（在多字节字符边界安全回退，绝不切出乱码字符）
  */
 export function generateLargeTextPayload(targetBytes: number, linePrefix = "payload-line"): string {
-  const safeBytes = Math.max(64, Math.floor(targetBytes));
+  if (!Number.isFinite(targetBytes) || targetBytes <= 0) {
+    throw new RangeError(`targetBytes 必须为正整数，当前为 ${targetBytes}`);
+  }
+  const safeBytes = Math.floor(targetBytes);
   const sampleLine = `${linePrefix}: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n`;
   const lineByteLen = Buffer.byteLength(sampleLine, "utf8");
   const repeatCount = Math.max(1, Math.ceil(safeBytes / Math.max(1, lineByteLen)));
@@ -94,7 +96,6 @@ export function generateLargeTextPayload(targetBytes: number, linePrefix = "payl
     return buf.toString("utf8");
   }
 
-  // 若 cut 点位于 UTF-8 续字节（10xxxxxx）内部，向前退回至该多字节字符起始位置，随后再剔除该不完整多字节字符首字节
   let end = safeBytes;
   while (end > 0 && (buf[end] & 0xc0) === 0x80) {
     end -= 1;
@@ -104,7 +105,7 @@ export function generateLargeTextPayload(targetBytes: number, linePrefix = "payl
 
 /** 生成深度嵌套 JSON 字符串，用于验证解析器递归上限与防栈溢出防护 */
 export function generateDeepNestedJson(depth = 64): string {
-  const safeDepth = Math.max(1, Math.floor(depth));
+  const safeDepth = Number.isFinite(depth) ? Math.max(1, Math.floor(depth)) : 1;
   return `${'{"node":'.repeat(safeDepth)}"leaf"${"}".repeat(safeDepth)}`;
 }
 
@@ -115,7 +116,7 @@ export interface RaceBarrier {
 
 /** 创建并发竞态栅栏（当第 participants 个调用 arrive() 时同时唤醒全部等待协程） */
 export function createRaceBarrier(participants: number): RaceBarrier {
-  const total = Math.max(1, Math.floor(participants));
+  const total = Number.isFinite(participants) ? Math.max(1, Math.floor(participants)) : 1;
   let arrived = 0;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -146,6 +147,7 @@ export function generateScaleRecords(
   count = 10_000,
   baseTimeMs = 1_760_000_000_000
 ): ScaleFixtureRecord[] {
+  const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
   const topics = [
     "索引性能优化",
     "流水线诊断",
@@ -154,8 +156,8 @@ export function generateScaleRecords(
     "query_index_pipeline",
     "session_recovery_flow"
   ];
-  const out: ScaleFixtureRecord[] = new Array(count);
-  for (let i = 0; i < count; i += 1) {
+  const out: ScaleFixtureRecord[] = new Array(safeCount);
+  for (let i = 0; i < safeCount; i += 1) {
     const topic = topics[i % topics.length];
     const token = `signature_token_${i % 250}`;
     const modTag = `模块_${i % 120}`;
@@ -194,28 +196,38 @@ export async function cleanupTempDirWithRetry(targetDir: string, maxRetries = 8)
 }
 
 /**
- * 安全卸载符号链接或 Windows NTFS 目录联接点（Junction），拒绝递归误删真实目录内容
+ * 安全卸载符号链接或 Windows NTFS 目录联接点（Junction），支持清理悬空软链且拒绝误删真实目录内容
  */
 export function removeJunctionOrSymlinkSafely(linkPath: string): boolean {
-  if (!linkPath || !fs.existsSync(linkPath)) return false;
-  const stat = fs.lstatSync(linkPath);
+  if (!linkPath) return false;
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(linkPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return false;
+    throw err;
+  }
+
   if (!stat.isSymbolicLink()) {
     throw new Error(`Refusing to unlink non-symlink path: ${linkPath}`);
   }
+
   if (os.platform() === "win32") {
     try {
-      fs.rmdirSync(linkPath);
+      fs.unlinkSync(linkPath);
       return true;
     } catch {
       try {
-        fs.unlinkSync(linkPath);
+        fs.rmdirSync(linkPath);
         return true;
       } catch {
-        execFileSync("cmd", ["/c", "rmdir", linkPath], { stdio: "ignore" });
+        fs.rmSync(linkPath, { recursive: false, force: true });
         return true;
       }
     }
   }
+
   fs.unlinkSync(linkPath);
   return true;
 }

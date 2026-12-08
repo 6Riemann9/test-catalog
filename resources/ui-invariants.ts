@@ -2,16 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/** 轻量结构化浏览器接口契约（零外部依赖，且与 Playwright Page/Locator 完全结构兼容） */
+/** 轻量结构化浏览器接口契约（零外部包依赖，严格类型下完全兼容 Playwright Page/Locator） */
 export interface BoxRect {
   x: number;
   y: number;
   width: number;
   height: number;
-}
-
-export interface ElementHandleLike {
-  [key: string]: unknown;
 }
 
 export interface LocatorLike {
@@ -20,8 +16,8 @@ export interface LocatorLike {
   isVisible(): Promise<boolean>;
   boundingBox(): Promise<BoxRect | null>;
   innerText(): Promise<string>;
-  elementHandle(): Promise<ElementHandleLike | null>;
-  evaluate<R>(fn: (el: any, arg?: any) => R, arg?: unknown): Promise<R>;
+  evaluate<R>(fn: (el: any) => R | Promise<R>): Promise<R>;
+  evaluate<R, Arg>(fn: (el: any, arg: Arg) => R | Promise<R>, arg: Arg): Promise<R>;
 }
 
 export interface ResponseLike {
@@ -40,10 +36,15 @@ export interface ConsoleMessageLike {
 }
 
 export interface PageLike {
-  evaluate<R>(fn: (arg?: any) => R, arg?: unknown): Promise<R>;
-  screenshot(options?: { path?: string; animations?: "disabled" | "allow"; fullPage?: boolean }): Promise<unknown>;
-  on(event: string, listener: (...args: any[]) => void): unknown;
-  off(event: string, listener: (...args: any[]) => void): unknown;
+  evaluate<R>(fn: () => R | Promise<R>): Promise<R>;
+  evaluate<R, Arg>(fn: (arg: Arg) => R | Promise<R>, arg: Arg): Promise<R>;
+  screenshot(options?: {
+    path?: string;
+    animations?: "disabled" | "allow";
+    fullPage?: boolean;
+  }): Promise<unknown>;
+  on(event: any, listener: (...args: any[]) => void): unknown;
+  off(event: any, listener: (...args: any[]) => void): unknown;
 }
 
 export interface ClipAuditResult {
@@ -56,10 +57,18 @@ export interface ClipAuditOptions {
   minVisibleRatio?: number;
   /** 是否同时执行 elementsFromPoint 遮挡检查，默认 false */
   checkOcclusion?: boolean;
+  /** 是否裁剪当前视口边界（长页面测试位于滚动区下方的正常元素时可传 false），默认 true */
+  checkViewport?: boolean;
+}
+
+export interface OcclusionAuditOptions {
+  /** 允许的最高采样点遮挡比例，默认 0.4（且中心点被遮挡即直接判失败） */
+  maxCoveredRatio?: number;
 }
 
 export interface OcclusionResult {
   obscured: boolean;
+  centerBlocked: boolean;
   coveredRatio: number;
   blockers: string[];
 }
@@ -106,25 +115,20 @@ export interface PageErrorCollector {
 export interface AuditTarget {
   locator: LocatorLike;
   label: string;
-  /** 检查项开关 */
   checkClip?: boolean;
   checkContrast?: boolean;
   checkViewport?: boolean;
   checkOcclusion?: boolean;
+  clipOptions?: ClipAuditOptions;
 }
 
 export interface PageAuditOptions {
   label?: string;
-  /** 若提供则同时校验横向溢出 */
   overflowContainers?: Array<{ locator?: LocatorLike; label: string; tolerancePx?: number }>;
-  /** 需校验互不重叠的兄弟定位组 */
   siblingGroups?: Array<{ locator: LocatorLike; label: string; tolerancePx?: number }>;
-  /** 单个关键控件检查列表 */
   targets?: AuditTarget[];
-  /** 是否校验裸露 i18n 键（默认 true） */
   checkI18n?: boolean;
   i18nOptions?: RawI18nOptions;
-  /** 若传入收集器，将把积压错误并入违规列表 */
   errorCollector?: PageErrorCollector;
 }
 
@@ -231,6 +235,9 @@ export async function assertWithinViewport(
   label: string,
   tolerancePx = 2
 ): Promise<void> {
+  const count = await locator.count();
+  assertInvariant(count > 0, `${label} 未匹配到任何 DOM 元素`, "viewport", { label });
+
   const box = await locator.boundingBox();
   assertInvariant(box !== null, `${label} 必须具备有效渲染尺寸`, "viewport", { label });
   const vp = await page.evaluate(() => ({
@@ -291,7 +298,7 @@ export async function assertNoHorizontalOverflow(
 
 /**
  * 校验页面不存在未翻译 i18n Key、未替换模板占位符或 [object Object]。
- * 默认跳过 <code>/<pre>/<kbd>/<samp> 区域，避免把技术文档或代码示例误杀。
+ * 自动跳过 <code>/<pre>/<kbd>/<samp>/<template> 及 display:none / visibility:hidden / hidden 隐藏节点。
  */
 export async function assertNoRawI18nKeys(
   page: PageLike,
@@ -303,30 +310,64 @@ export async function assertNoRawI18nKeys(
       ? options.prefixes.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")
       : "";
   const customSource = options.customPattern?.source ?? "";
-  const ignoreSources = (options.ignorePatterns ?? []).map((re) => re.source);
+  const customFlags = options.customPattern
+    ? options.customPattern.flags.includes("g")
+      ? options.customPattern.flags
+      : `${options.customPattern.flags}g`
+    : "g";
+  const ignoreDefs = (options.ignorePatterns ?? []).map((re) => ({
+    source: re.source,
+    flags: re.flags.replace(/g/g, "")
+  }));
   const enableGeneric = Boolean(options.enableGenericPattern);
 
   const leaked = await page.evaluate(
     (payload: {
       prefixGroup: string;
       customSource: string;
-      ignoreSources: string[];
+      customFlags: string;
+      ignoreDefs: Array<{ source: string; flags: string }>;
       ignoredTldSource: string;
       enableGeneric: boolean;
     }) => {
-      const { prefixGroup: pg, customSource: cs, ignoreSources: ig, ignoredTldSource, enableGeneric: gen } =
-        payload;
+      const {
+        prefixGroup: pg,
+        customSource: cs,
+        customFlags: cf,
+        ignoreDefs: ig,
+        ignoredTldSource,
+        enableGeneric: gen
+      } = payload;
       const root = document.body;
       if (!root) return [];
 
-      // 通过 TreeWalker 收集可见且非代码/脚本区域的纯文本，避免误扫代码块
-      const ignoredTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "KBD", "SAMP"]);
+      const ignoredTags = new Set([
+        "SCRIPT",
+        "STYLE",
+        "NOSCRIPT",
+        "TEMPLATE",
+        "CODE",
+        "PRE",
+        "KBD",
+        "SAMP"
+      ]);
       const parts: string[] = [];
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
           let cur: Element | null = node.parentElement;
           while (cur) {
             if (ignoredTags.has(cur.tagName)) return NodeFilter.FILTER_REJECT;
+            if (cur.hasAttribute && cur.hasAttribute("hidden")) return NodeFilter.FILTER_REJECT;
+            if (typeof getComputedStyle === "function") {
+              const csStyle = getComputedStyle(cur);
+              if (
+                csStyle.display === "none" ||
+                csStyle.visibility === "hidden" ||
+                csStyle.visibility === "collapse"
+              ) {
+                return NodeFilter.FILTER_REJECT;
+              }
+            }
             cur = cur.parentElement;
           }
           return NodeFilter.FILTER_ACCEPT;
@@ -339,7 +380,7 @@ export async function assertNoRawI18nKeys(
       const text = parts.join(" ");
 
       const hits = new Set<string>();
-      const ignoreRes = ig.map((s) => new RegExp(s, "i"));
+      const ignoreRes = ig.map((d) => new RegExp(d.source, d.flags));
       const tldRe = new RegExp(ignoredTldSource, "i");
       const shouldIgnore = (token: string): boolean => ignoreRes.some((re) => re.test(token));
 
@@ -354,7 +395,7 @@ export async function assertNoRawI18nKeys(
       if (pg) {
         const prefixRe = new RegExp(`\\b(?:${pg})\\.[a-z0-9_.-]+\\b`, "gi");
         for (const m of text.match(prefixRe) ?? []) {
-          if (!shouldIgnore(m)) hits.add(m);
+          if (!tldRe.test(m) && !shouldIgnore(m)) hits.add(m);
         }
       } else if (gen) {
         const genericThreePart =
@@ -365,7 +406,7 @@ export async function assertNoRawI18nKeys(
       }
 
       if (cs) {
-        const customRe = new RegExp(cs, "g");
+        const customRe = new RegExp(cs, cf);
         for (const m of text.match(customRe) ?? []) {
           if (!shouldIgnore(m)) hits.add(m);
         }
@@ -375,7 +416,8 @@ export async function assertNoRawI18nKeys(
     {
       prefixGroup,
       customSource,
-      ignoreSources,
+      customFlags,
+      ignoreDefs,
       ignoredTldSource: DEFAULT_IGNORED_TLD_RE.source,
       enableGeneric
     }
@@ -425,20 +467,23 @@ export async function captureAuditScreenshot(
 }
 
 /**
- * 校验元素是否被高 z-index 浮层、遮罩或兄弟节点物理遮挡（基于 elementsFromPoint 多点命中探测）
+ * 校验元素是否被高 z-index 浮层、祖先背景或兄弟遮罩物理遮挡（基于 elementsFromPoint 多点命中探测）。
+ * 直接通过 locator.evaluate 执行，零句柄泄漏；中心点被挡或遮挡比例达标即判阻塞。
  */
 export async function assertNotObscured(
-  page: PageLike,
+  _page: PageLike,
   locator: LocatorLike,
-  label: string
+  label: string,
+  options: OcclusionAuditOptions = {}
 ): Promise<OcclusionResult> {
-  const handle = await locator.elementHandle();
-  assertInvariant(handle !== null, `${label} 未挂载或找不到 DOM 元素`, "occlusion", { label });
+  const count = await locator.count();
+  assertInvariant(count > 0, `${label} 未挂载或找不到 DOM 元素`, "occlusion", { label });
+  const maxCoveredRatio = options.maxCoveredRatio ?? 0.4;
 
-  const audit = await page.evaluate((el: Element) => {
+  const audit = await locator.evaluate((el: Element, threshold: number) => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) {
-      return { obscured: true, coveredRatio: 1, blockers: ["zero-size"] };
+      return { obscured: true, centerBlocked: true, coveredRatio: 1, blockers: ["zero-size"] };
     }
     const padX = Math.min(4, r.width * 0.15);
     const padY = Math.min(4, r.height * 0.15);
@@ -452,35 +497,46 @@ export async function assertNotObscured(
 
     const blockers = new Set<string>();
     let covered = 0;
-    for (const [x, y] of pts) {
+    let centerBlocked = false;
+
+    for (let idx = 0; idx < pts.length; idx += 1) {
+      const [x, y] = pts[idx];
       if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
         covered += 1;
+        if (idx === 0) centerBlocked = true;
         blockers.add("out-of-viewport");
         continue;
       }
-      const stack = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [];
+      const rootNode = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+      const rootWithHit =
+        rootNode && typeof (rootNode as unknown as { elementsFromPoint?: unknown }).elementsFromPoint === "function"
+          ? (rootNode as unknown as { elementsFromPoint: (px: number, py: number) => Element[] })
+          : document;
+      const stack = rootWithHit.elementsFromPoint ? rootWithHit.elementsFromPoint(x, y) : [];
       if (stack.length === 0) continue;
       const top = stack[0];
+      // 若命中点最顶层既不是自己也不是自身子元素（包含落入父级背景之后的情形），即属于被遮挡
       if (top !== el && !el.contains(top)) {
-        // 检查 top 是否属于穿透的自己祖先不透明背景（常见于子节点命中）；若 top 不包含 el，说明被外部兄弟/遮罩盖住
-        if (!top.contains(el)) {
-          covered += 1;
-          const idAttr = top.getAttribute("data-testid") || top.id;
-          blockers.add(`${top.tagName.toLowerCase()}${idAttr ? `#${idAttr}` : ""}`);
-        }
+        covered += 1;
+        if (idx === 0) centerBlocked = true;
+        const idAttr = (top.getAttribute && top.getAttribute("data-testid")) || top.id;
+        blockers.add(`${top.tagName.toLowerCase()}${idAttr ? `#${idAttr}` : ""}`);
       }
     }
+
     const coveredRatio = covered / pts.length;
     return {
-      obscured: coveredRatio >= 0.6,
+      obscured: centerBlocked || coveredRatio >= threshold,
+      centerBlocked,
       coveredRatio,
       blockers: [...blockers]
     };
-  }, handle);
+  }, maxCoveredRatio);
 
   assertInvariant(
     !audit.obscured,
-    `[遮挡缺陷] ${label}: ${(audit.coveredRatio * 100).toFixed(0)}% 采样点被遮挡 (${audit.blockers.join(", ")})`,
+    `[遮挡缺陷] ${label}: ${(audit.coveredRatio * 100).toFixed(0)}% 采样点被遮挡` +
+      `${audit.centerBlocked ? "（含中心点击点）" : ""} (${audit.blockers.join(", ")})`,
     "occlusion",
     audit as unknown as Record<string, unknown>
   );
@@ -489,8 +545,8 @@ export async function assertNotObscured(
 }
 
 /**
- * 校验元素未被祖先 overflow 容器或 transform/will-change 包含块裁切。
- * 修复 CSS absolute/fixed 包含块跃迁（absolute 跳过 position: static 祖先）与 Shadow DOM 穿透。
+ * 校验元素未被祖先 overflow / contain:paint 容器或 transform 包含块裁切。
+ * 修复 CSS absolute/fixed 包含块跃迁、跨 iframe nodeType 判断、独立变换属性与可配视口裁剪开关。
  */
 export async function assertNotClippedByOverflowAncestor(
   page: PageLike,
@@ -504,12 +560,14 @@ export async function assertNotClippedByOverflowAncestor(
       : (minRatioOrOptions.minVisibleRatio ?? 0.95);
   const checkOcclusion =
     typeof minRatioOrOptions === "object" ? Boolean(minRatioOrOptions.checkOcclusion) : false;
+  const checkViewport =
+    typeof minRatioOrOptions === "object" ? minRatioOrOptions.checkViewport !== false : true;
 
-  const handle = await locator.elementHandle();
-  assertInvariant(handle !== null, `${label} 未挂载或找不到 DOM 元素`, "clip", { label });
+  const count = await locator.count();
+  assertInvariant(count > 0, `${label} 未挂载或找不到 DOM 元素`, "clip", { label });
 
-  const audit = await page.evaluate((el: Element) => {
-    if (!el || !(el instanceof HTMLElement || el instanceof SVGElement)) {
+  const audit = await locator.evaluate((el: Element, shouldCheckViewport: boolean) => {
+    if (!el || el.nodeType !== 1) {
       return { visibleRatio: 0, rect: null, clippedRect: null, clippedBy: ["not-element"] };
     }
     const r = el.getBoundingClientRect();
@@ -523,36 +581,45 @@ export async function assertNotClippedByOverflowAncestor(
       };
     }
 
-    let left = Math.max(0, r.left);
-    let top = Math.max(0, r.top);
-    let right = Math.min(window.innerWidth, r.right);
-    let bottom = Math.min(window.innerHeight, r.bottom);
+    let left = shouldCheckViewport ? Math.max(0, r.left) : r.left;
+    let top = shouldCheckViewport ? Math.max(0, r.top) : r.top;
+    let right = shouldCheckViewport ? Math.min(window.innerWidth, r.right) : r.right;
+    let bottom = shouldCheckViewport ? Math.min(window.innerHeight, r.bottom) : r.bottom;
     const clippedBy: string[] = [];
 
-    if (left > r.left + 1 || top > r.top + 1 || right < r.right - 1 || bottom < r.bottom - 1) {
+    if (
+      shouldCheckViewport &&
+      (left > r.left + 1 || top > r.top + 1 || right < r.right - 1 || bottom < r.bottom - 1)
+    ) {
       clippedBy.push(`viewport(${window.innerWidth}x${window.innerHeight})`);
     }
 
     const isContainingBlockForFixed = (cs: CSSStyleDeclaration): boolean => {
       if (cs.transform && cs.transform !== "none") return true;
+      if ((cs as unknown as Record<string, string>).translate && (cs as unknown as Record<string, string>).translate !== "none") return true;
+      if ((cs as unknown as Record<string, string>).scale && (cs as unknown as Record<string, string>).scale !== "none") return true;
+      if ((cs as unknown as Record<string, string>).rotate && (cs as unknown as Record<string, string>).rotate !== "none") return true;
       if (cs.perspective && cs.perspective !== "none") return true;
       if (cs.filter && cs.filter !== "none") return true;
       if (cs.backdropFilter && cs.backdropFilter !== "none") return true;
       if (cs.contain && /\b(layout|paint|strict|content)\b/.test(cs.contain)) return true;
+      if ((cs as unknown as Record<string, string>).containerType && (cs as unknown as Record<string, string>).containerType !== "normal") return true;
       if (
         cs.willChange &&
-        /\b(transform|perspective|filter|backdrop-filter)\b/.test(cs.willChange)
+        /\b(transform|translate|scale|rotate|perspective|filter|backdrop-filter)\b/.test(
+          cs.willChange
+        )
       ) {
         return true;
       }
       return false;
     };
 
-    const getParentCrossShadow = (node: Element): HTMLElement | null => {
+    const getParentCrossShadow = (node: Element): Element | null => {
       if (node.parentElement) return node.parentElement;
       const root = node.getRootNode?.();
-      if (root && "host" in root && (root as ShadowRoot).host instanceof HTMLElement) {
-        return (root as ShadowRoot).host as HTMLElement;
+      if (root && "host" in root && (root as ShadowRoot).host) {
+        return (root as ShadowRoot).host;
       }
       return null;
     };
@@ -560,9 +627,10 @@ export async function assertNotClippedByOverflowAncestor(
     const selfPos = getComputedStyle(el).position;
     let skipUntilFixedCb = selfPos === "fixed";
     let skipStaticForAbsolute = selfPos === "absolute";
-    let cur: HTMLElement | null = getParentCrossShadow(el);
+    let cur: Element | null = getParentCrossShadow(el);
+    const rootDoc = el.ownerDocument?.documentElement || document.documentElement;
 
-    while (cur && cur !== document.documentElement) {
+    while (cur && cur !== rootDoc) {
       const cs = getComputedStyle(cur);
       const isCbForFixed = isContainingBlockForFixed(cs);
 
@@ -575,7 +643,6 @@ export async function assertNotClippedByOverflowAncestor(
           continue;
         }
       } else if (skipStaticForAbsolute) {
-        // CSS 规范：absolute 元素的包含块是最近非 static 祖先或形成固定包含块的祖先
         const isPosAncestor = cs.position !== "static" || isCbForFixed;
         if (!isPosAncestor) {
           cur = getParentCrossShadow(cur);
@@ -585,16 +652,20 @@ export async function assertNotClippedByOverflowAncestor(
         if (cs.position === "fixed") skipUntilFixedCb = true;
       }
 
+      const clipsContain = Boolean(cs.contain && /\b(paint|strict|content)\b/.test(cs.contain));
       const clipsX =
+        clipsContain ||
         cs.overflowX === "hidden" ||
         cs.overflowX === "clip" ||
         cs.overflowX === "auto" ||
         cs.overflowX === "scroll";
       const clipsY =
+        clipsContain ||
         cs.overflowY === "hidden" ||
         cs.overflowY === "clip" ||
         cs.overflowY === "auto" ||
         cs.overflowY === "scroll";
+
       if (clipsX || clipsY) {
         const ar = cur.getBoundingClientRect();
         const nl = clipsX ? Math.max(left, ar.left) : left;
@@ -602,8 +673,8 @@ export async function assertNotClippedByOverflowAncestor(
         const nr = clipsX ? Math.min(right, ar.right) : right;
         const nb = clipsY ? Math.min(bottom, ar.bottom) : bottom;
         if (nl > left + 0.5 || nt > top + 0.5 || nr < right - 0.5 || nb < bottom - 0.5) {
-          const testId = cur.getAttribute("data-testid");
-          const tag = `${cur.tagName.toLowerCase()}${testId ? `[${testId}]` : ""}(${cs.overflowX}/${cs.overflowY})`;
+          const testId = cur.getAttribute && cur.getAttribute("data-testid");
+          const tag = `${cur.tagName.toLowerCase()}${testId ? `[${testId}]` : ""}(${cs.overflowX}/${cs.overflowY}${clipsContain ? ",contain" : ""})`;
           clippedBy.push(tag);
         }
         left = nl;
@@ -627,7 +698,7 @@ export async function assertNotClippedByOverflowAncestor(
       clippedRect: { x: left, y: top, w: visW, h: visH },
       clippedBy
     };
-  }, handle);
+  }, checkViewport);
 
   assertInvariant(
     audit.visibleRatio >= minVisibleRatio,
@@ -645,17 +716,17 @@ export async function assertNotClippedByOverflowAncestor(
 }
 
 /**
- * 计算文本前景色与沿祖先合成背景色之间的 WCAG 2.1 对比度。
- * 特性：1x1 Canvas 解码 oklch/color-mix/lab 等现代 CSS 颜色、累乘祖先 opacity、穿透 Shadow DOM 并识别暗/亮色基准画布。
+ * 计算文本前景色与沿祖先层叠合成背景色之间的 WCAG 2.1 对比度。
+ * 按真实 CSS stacking opacity 从内到外离屏合并（彻底消灭半透明禁用按钮造假绿与 opacity:0 假值 Bug）。
  */
 export async function measureElementContrast(
-  page: PageLike,
+  _page: PageLike,
   locator: LocatorLike
 ): Promise<ContrastResult> {
-  const handle = await locator.elementHandle();
-  assertInvariant(handle !== null, "measureElementContrast: 找不到目标元素", "contrast");
+  const count = await locator.count();
+  assertInvariant(count > 0, "measureElementContrast: 找不到目标元素", "contrast");
 
-  return await page.evaluate((el: Element) => {
+  return await locator.evaluate((el: Element) => {
     let canvasCtx: CanvasRenderingContext2D | null = null;
     try {
       const c = document.createElement("canvas");
@@ -666,9 +737,14 @@ export async function measureElementContrast(
       canvasCtx = null;
     }
 
+    const parseOpacity = (raw: string | undefined): number => {
+      if (raw === undefined || raw === null || raw === "") return 1;
+      const n = parseFloat(raw);
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+    };
+
     const parseCssColor = (color: string): [number, number, number, number] => {
       if (!color || color === "transparent") return [0, 0, 0, 0];
-      // 优先正则快速解析逗号或现代空格语法 rgb(r g b / a)
       const commaMatch =
         /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+%?))?\s*\)/i.exec(
           color
@@ -687,7 +763,6 @@ export async function measureElementContrast(
           aRaw === undefined ? 1 : aRaw.endsWith("%") ? parseFloat(aRaw) / 100 : Number(aRaw);
         return [Number(spaceMatch[1]), Number(spaceMatch[2]), Number(spaceMatch[3]), alpha];
       }
-      // 对于 oklch / oklab / color-mix / color(srgb ...) 等现代 CSS 色值交由浏览器 2D Canvas 原生解码为 sRGB
       if (canvasCtx) {
         canvasCtx.clearRect(0, 0, 1, 1);
         canvasCtx.fillStyle = "rgba(0,0,0,0)";
@@ -724,49 +799,60 @@ export async function measureElementContrast(
     const getParentCrossShadow = (node: Element): Element | null => {
       if (node.parentElement) return node.parentElement;
       const root = node.getRootNode?.();
-      if (root && "host" in root && (root as ShadowRoot).host instanceof Element) {
+      if (root && "host" in root && (root as ShadowRoot).host) {
         return (root as ShadowRoot).host;
       }
       return null;
     };
 
-    // 收集从元素到根节点链，顺带计算祖先累乘透明度 opacity
     const chain: Array<{ el: Element; cs: CSSStyleDeclaration }> = [];
     let cur: Element | null = el;
     let effectiveOpacity = 1;
     while (cur) {
       const curStyle = getComputedStyle(cur);
-      const op = parseFloat(curStyle.opacity);
-      if (Number.isFinite(op)) effectiveOpacity *= Math.max(0, Math.min(1, op));
+      effectiveOpacity *= parseOpacity(curStyle.opacity);
       chain.push({ el: cur, cs: curStyle });
       cur = getParentCrossShadow(cur);
     }
 
-    // 依据页面 color-scheme 与系统暗色偏好决定最底层默认画布颜色（不再硬编码纯白）
-    const rootStyle = getComputedStyle(document.documentElement);
+    // 准确模拟 CSS 离屏分层透明度合并：从自身 (i=0) 向外逐层复合背景并同步应用每一层的 opacity
+    const selfStyle = chain[0].cs;
+    const selfOp = parseOpacity(selfStyle.opacity);
+    const selfBg = parseCssColor(selfStyle.backgroundColor);
+    const selfFg = parseCssColor(selfStyle.color);
+
+    let bgLayer: [number, number, number, number] = [selfBg[0], selfBg[1], selfBg[2], selfBg[3] * selfOp];
+    const selfFgOverBg = compositeOver(selfFg, selfBg);
+    let fgLayer: [number, number, number, number] = [
+      selfFgOverBg[0],
+      selfFgOverBg[1],
+      selfFgOverBg[2],
+      selfFgOverBg[3] * selfOp
+    ];
+
+    for (let i = 1; i < chain.length; i += 1) {
+      const ancStyle = chain[i].cs;
+      const ancBg = parseCssColor(ancStyle.backgroundColor);
+      const ancOp = parseOpacity(ancStyle.opacity);
+      const mergedBg = compositeOver(bgLayer, ancBg);
+      const mergedFg = compositeOver(fgLayer, ancBg);
+      bgLayer = [mergedBg[0], mergedBg[1], mergedBg[2], mergedBg[3] * ancOp];
+      fgLayer = [mergedFg[0], mergedFg[1], mergedFg[2], mergedFg[3] * ancOp];
+    }
+
+    const rootDoc = el.ownerDocument?.documentElement || document.documentElement;
+    const rootStyle = getComputedStyle(rootDoc);
     const scheme = rootStyle.colorScheme || "";
     const prefersDark =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-color-scheme: dark)").matches;
     const isDarkBase = scheme.includes("dark") && (!scheme.includes("light") || prefersDark);
-    let resolvedBg: [number, number, number, number] = isDarkBase
+    const canvasBase: [number, number, number, number] = isDarkBase
       ? [18, 18, 18, 1]
       : [255, 255, 255, 1];
 
-    // 自顶向下逐层合成背景与非根节点 opacity 混合
-    for (let i = chain.length - 1; i >= 0; i -= 1) {
-      const { cs } = chain[i];
-      const bg = parseCssColor(cs.backgroundColor);
-      const op = i > 0 ? Math.max(0, Math.min(1, parseFloat(cs.opacity) || 1)) : 1;
-      if (bg[3] > 0) {
-        resolvedBg = compositeOver([bg[0], bg[1], bg[2], bg[3] * op], resolvedBg);
-      }
-    }
-
-    const selfStyle = chain[0].cs;
-    const fgRaw = parseCssColor(selfStyle.color);
-    const fgAlpha = fgRaw[3] * effectiveOpacity;
-    const resolvedFg = compositeOver([fgRaw[0], fgRaw[1], fgRaw[2], fgAlpha], resolvedBg);
+    const resolvedBg = compositeOver(bgLayer, canvasBase);
+    const resolvedFg = compositeOver(fgLayer, canvasBase);
 
     const l1 = luminance(resolvedFg);
     const l2 = luminance(resolvedBg);
@@ -785,7 +871,7 @@ export async function measureElementContrast(
       passAA: ratio >= threshold,
       effectiveOpacity: Number(effectiveOpacity.toFixed(3))
     };
-  }, handle);
+  });
 }
 
 /** 断言元素满足 WCAG AA 对比度门禁 */
@@ -805,7 +891,7 @@ export async function assertElementContrastAA(
   return res;
 }
 
-/** 校验一组同级交互控件不存在宽度坍塌（<=2px）、被裁切或互相重叠 */
+/** 校验一组同级交互控件不存在宽度坍塌（<=2px）、被裁切（>=95%）或互相重叠 */
 export async function assertNoHorizontalClipOrZeroWidth(
   page: PageLike,
   locators: LocatorLike,
@@ -825,7 +911,7 @@ export async function assertNoHorizontalClipOrZeroWidth(
       "zero-width",
       { box }
     );
-    await assertNotClippedByOverflowAncestor(page, item, `${label} #${i}`, 0.9);
+    await assertNotClippedByOverflowAncestor(page, item, `${label} #${i}`, 0.95);
   }
 }
 
@@ -933,7 +1019,6 @@ export async function auditPageUI(
     violations.push({ rule, label, severity: "error", message: msg, details });
   };
 
-  // 1. 页面级水平溢出
   checked += 1;
   try {
     await assertNoHorizontalOverflow(page, pageLabel);
@@ -950,7 +1035,6 @@ export async function auditPageUI(
     }
   }
 
-  // 2. 兄弟控件重叠检查
   for (const grp of options.siblingGroups ?? []) {
     checked += 1;
     try {
@@ -960,7 +1044,6 @@ export async function auditPageUI(
     }
   }
 
-  // 3. 目标控件（视口 / 裁切 / 遮挡 / 对比度）
   for (const target of options.targets ?? []) {
     if (target.checkViewport) {
       checked += 1;
@@ -973,7 +1056,12 @@ export async function auditPageUI(
     if (target.checkClip !== false) {
       checked += 1;
       try {
-        await assertNotClippedByOverflowAncestor(page, target.locator, target.label);
+        await assertNotClippedByOverflowAncestor(
+          page,
+          target.locator,
+          target.label,
+          target.clipOptions ?? 0.95
+        );
       } catch (err) {
         captureFailure("clip", target.label, err);
       }
@@ -996,7 +1084,6 @@ export async function auditPageUI(
     }
   }
 
-  // 4. 裸露 i18n Key 扫描
   if (options.checkI18n !== false) {
     checked += 1;
     try {
@@ -1006,7 +1093,6 @@ export async function auditPageUI(
     }
   }
 
-  // 5. 并入错误收集器累积的运行时异常
   if (options.errorCollector) {
     checked += 1;
     try {

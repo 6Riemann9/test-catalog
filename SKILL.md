@@ -5,7 +5,7 @@ description: >-
   当需要为局部 PR 补定向测试、开展发版前深度找 Bug 审计、建设零污染测试基座或执行发版签核门禁时使用（test catalog / T0-T3 / E2E audit）。
 ---
 
-# test-catalog（v2.0 · 代码即目录与零污染 QA 治理）
+# test-catalog（v2.1 · 代码即目录与零污染 QA 治理）
 
 以**测试源码标签为单一真相源**，通过 4 模态路由精准匹配开发与发版诉求：补小改动不强制先写大文档，用 `T0–T3` 按改动半径精确跑测，用量化探针和实证台账彻底消除假绿。
 
@@ -15,10 +15,10 @@ description: >-
 
 | 用户诉求 | 选择轨道 | 最小必做闭环（直接开干） |
 |---|---|---|
-| **局部改动 / 修 Bug / PR 补测** | **Track A · 定向补测** | 1. 读涉改模块边界（Seam）<br>2. 在合适层级（`L1/L2` 优先，`L3` 兜底）直接落盘测试，并标注 `@TC-xxx @R0/R1 @T0 @covers ...`<br>3. 跑 `select-tests.mjs --tier T0` 定向过绿；若项目已有目录再跑 `sync-catalog.mjs` 自动同步 |
+| **局部改动 / 修 Bug / PR 补测** | **Track A · 定向补测** | 1. 读涉改模块边界（Seam）<br>2. 在合适层级（`L1/L2` 优先，`L3` 兜底）直接落盘测试，并标注 `@TC-xxx @R0/R1 @T0 @covers ...`<br>3. 跑 `select-tests.mjs --tier T0 --run` 实际执行定向测试过绿；若有目录再跑 `sync-catalog.mjs` 自动同步 |
 | **深度找 Bug / 版本体检审计** | **Track B · 实证审计** | 1. 跑 `L0–L3` + 白盒竞态/安全扫查（UI 项目挂 `ui-invariants.ts` `auditPageUI` 与 `requestfailed` 监听，并人眼审图）<br>2. 仅基于 7 类实证标签输出 `BUG-AUDIT-LEDGER.md`<br>3. 跑 `validate-catalog.mjs --ledger ... --strict --fail-on-block` |
 | **首次建立测试体系与隔离基座** | **Track C · 体系建基** | 1. 跑 `scaffold-catalog.mjs --json` 盘点技术栈与存量资产<br>2. 落盘零污染测试环境、拷入 `worst-case-fixtures.ts` / `ui-invariants.ts`<br>3. 跑 `scaffold-catalog.mjs --mode minimal` + `sync-catalog.mjs` 从代码生成目录 |
-| **发版前全套签核与门禁放行** | **Track D · 发版签核** | 1. 跑 `T2` 全套自动套件 + `L6` 人工手操与 SBTM 漫游填完 `MANUAL-QA-SIGNOFF.md`<br>2. 跑 `validate-catalog.mjs --strict --release --fail-on-block` 验证零 `PENDING`、零未关闭 `P0` 且健康分 `>= 80` |
+| **发版前全套签核与门禁放行** | **Track D · 发版签核** | 1. 跑 `T2` 全套自动套件 + 填完 `BUG-AUDIT-LEDGER.md`（若尚无则 `scaffold --mode full` 补齐）与 `MANUAL-QA-SIGNOFF.md`<br>2. 跑 `validate-catalog.mjs --catalog ... --ledger ... --signoff ... --strict --release --fail-on-block` 验证零 `PENDING`、零未关闭 `P0` 且健康分 `>= 80` |
 
 > **脚本路径约定**：以当前被加载 `SKILL.md` 的所在目录为 `<skill-dir>`，优先在已安装路径查找 `scripts/*.mjs`；禁止在目标业务仓目录下猜想调用技能脚本。
 
@@ -28,8 +28,8 @@ description: >-
 
 1. **仓库盘点与骨架初始化**：
    `node "<skill-dir>/scripts/scaffold-catalog.mjs" --repo "<目标仓>" [--mode minimal|full] [--out "<dir>"] [--json]`
-2. **变更半径定向选测（`T0 / T1 / T2`）**：
-   `node "<skill-dir>/scripts/select-tests.mjs" --repo "<目标仓>" --tier T0 [--base HEAD]`
+2. **变更半径定向选测与执行（`T0 / T1 / T2`）**：
+   `node "<skill-dir>/scripts/select-tests.mjs" --repo "<目标仓>" --tier T0 [--base HEAD] [--run]`
 3. **代码即目录反向同步（只更新 `AUTO-CATALOG` 区块，不伤手写区）**：
    `node "<skill-dir>/scripts/sync-catalog.mjs" --repo "<目标仓>" --catalog "<dir>/TEST-CATALOG.md"`
 4. **门禁校验与健康分裁决**：

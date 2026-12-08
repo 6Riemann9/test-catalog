@@ -31,7 +31,64 @@ export const DEFAULT_SCORING_CONFIG = {
 };
 
 /**
- * 读取并合并健康分配置文件（若指定 --config 不存在则直接报错；否则尝试读取默认目录下的 test-catalog.config.json）
+ * 校验评分配置合法性：禁止 null/非对象、负数扣分权重、非法基准分或越界放行阈值
+ * @param {any} raw 待校验原始 JSON 对象
+ * @returns {typeof DEFAULT_SCORING_CONFIG} 校验并合并后的安全评分配置
+ */
+export function validateAndNormalizeScoringConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Scoring config must be a non-null JSON object.");
+  }
+
+  const baseScore =
+    raw.baseScore === undefined ? DEFAULT_SCORING_CONFIG.baseScore : Number(raw.baseScore);
+  if (!Number.isFinite(baseScore) || baseScore <= 0) {
+    throw new Error(`Invalid baseScore (${raw.baseScore}): must be a finite number > 0.`);
+  }
+
+  const passThreshold =
+    raw.passThreshold === undefined
+      ? DEFAULT_SCORING_CONFIG.passThreshold
+      : Number(raw.passThreshold);
+  if (!Number.isFinite(passThreshold) || passThreshold < 0 || passThreshold > baseScore) {
+    throw new Error(
+      `Invalid passThreshold (${raw.passThreshold}): must be within [0, ${baseScore}].`
+    );
+  }
+
+  const blockOnP0 =
+    raw.blockOnP0 === undefined ? DEFAULT_SCORING_CONFIG.blockOnP0 : raw.blockOnP0;
+  if (typeof blockOnP0 !== "boolean") {
+    throw new Error(`Invalid blockOnP0 (${raw.blockOnP0}): must be a boolean.`);
+  }
+
+  const rawPenalties = raw.penalties === undefined ? {} : raw.penalties;
+  if (!rawPenalties || typeof rawPenalties !== "object" || Array.isArray(rawPenalties)) {
+    throw new Error("Invalid penalties: must be a plain object.");
+  }
+
+  const penalties = {};
+  for (const level of ["P0", "P1", "P2", "P3"]) {
+    const val =
+      rawPenalties[level] === undefined
+        ? DEFAULT_SCORING_CONFIG.penalties[level]
+        : Number(rawPenalties[level]);
+    if (!Number.isFinite(val) || val < 0) {
+      throw new Error(`Invalid penalties.${level} (${rawPenalties[level]}): must be >= 0.`);
+    }
+    penalties[level] = val;
+  }
+
+  return {
+    baseScore,
+    passThreshold,
+    blockOnP0,
+    penalties
+  };
+}
+
+/**
+ * 读取并校验健康分配置文件（若指定 --config 不存在或非法则直接抛错；否则尝试读取默认目录下的 test-catalog.config.json）
  * @param {string | null | undefined} explicitConfigPath 显式指定的配置文件路径
  * @param {string | null | undefined} fallbackDir 默认搜索目录（通常为 repo 根目录）
  * @returns {typeof DEFAULT_SCORING_CONFIG} 合并后的评分配置
@@ -58,25 +115,12 @@ export function loadScoringConfig(explicitConfigPath, fallbackDir) {
   }
 
   const raw = JSON.parse(fs.readFileSync(targetPath, "utf8"));
-  const merged = {
-    baseScore: Number.isFinite(raw.baseScore) ? raw.baseScore : DEFAULT_SCORING_CONFIG.baseScore,
-    passThreshold: Number.isFinite(raw.passThreshold)
-      ? raw.passThreshold
-      : DEFAULT_SCORING_CONFIG.passThreshold,
-    blockOnP0: typeof raw.blockOnP0 === "boolean" ? raw.blockOnP0 : DEFAULT_SCORING_CONFIG.blockOnP0,
-    penalties: {
-      P0: Number.isFinite(raw?.penalties?.P0) ? raw.penalties.P0 : DEFAULT_SCORING_CONFIG.penalties.P0,
-      P1: Number.isFinite(raw?.penalties?.P1) ? raw.penalties.P1 : DEFAULT_SCORING_CONFIG.penalties.P1,
-      P2: Number.isFinite(raw?.penalties?.P2) ? raw.penalties.P2 : DEFAULT_SCORING_CONFIG.penalties.P2,
-      P3: Number.isFinite(raw?.penalties?.P3) ? raw.penalties.P3 : DEFAULT_SCORING_CONFIG.penalties.P3
-    }
-  };
-  return merged;
+  return validateAndNormalizeScoringConfig(raw);
 }
 
 /**
- * 计算应用健康度总分与放行决策。
- * 若在严格或发版模式下证据链为空（auditComplete === false），返回 INCOMPLETE 而非假绿 100 分 SHIP。
+ * 计算应用健康度总分与放行决策（严格钳制到 [0, baseScore]）。
+ * 若在严格或发版模式下证据链不完整（auditComplete === false），返回 INCOMPLETE 而非假绿 SHIP。
  * @param {{ P0: number, P1: number, P2: number, P3: number }} activeCounts 未关闭缺陷计数
  * @param {typeof DEFAULT_SCORING_CONFIG} config 评分配置
  * @param {boolean} auditComplete 证据盘点表是否存在有效已执行检查
@@ -90,17 +134,20 @@ export function computeHealthScore(
   strictOrRelease = false
 ) {
   const counts = {
-    P0: Number(activeCounts?.P0 || 0),
-    P1: Number(activeCounts?.P1 || 0),
-    P2: Number(activeCounts?.P2 || 0),
-    P3: Number(activeCounts?.P3 || 0)
+    P0: Math.max(0, Number(activeCounts?.P0 || 0)),
+    P1: Math.max(0, Number(activeCounts?.P1 || 0)),
+    P2: Math.max(0, Number(activeCounts?.P2 || 0)),
+    P3: Math.max(0, Number(activeCounts?.P3 || 0))
   };
 
   const p = config.penalties;
   const rawPenalty = Number(
     (counts.P0 * p.P0 + counts.P1 * p.P1 + counts.P2 * p.P2 + counts.P3 * p.P3).toFixed(2)
   );
-  const computedHealthScore = Math.max(0, Number((config.baseScore - rawPenalty).toFixed(1)));
+  const computedHealthScore = Math.min(
+    config.baseScore,
+    Math.max(0, Number((config.baseScore - rawPenalty).toFixed(1)))
+  );
 
   let gateDecision = "SHIP";
   if ((config.blockOnP0 && counts.P0 > 0) || computedHealthScore < config.passThreshold) {

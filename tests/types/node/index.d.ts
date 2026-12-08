@@ -33,7 +33,7 @@ declare class Buffer extends Uint8Array {
 }
 
 declare module "node:fs" {
-  export interface StatsLike {
+  export interface Stats {
     isSymbolicLink(): boolean;
     isDirectory(): boolean;
     isFile(): boolean;
@@ -44,7 +44,7 @@ declare module "node:fs" {
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function rmdirSync(path: string): void;
   export function unlinkSync(path: string): void;
-  export function lstatSync(path: string): StatsLike;
+  export function lstatSync(path: string): Stats;
 }
 
 declare module "node:os" {

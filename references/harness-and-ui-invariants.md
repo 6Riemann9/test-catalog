@@ -43,9 +43,9 @@
 
 | 探针函数 | 量化检测逻辑与 v2 增强点 | 专治哪类隐藏 Bug |
 |---|---|---|
-| `assertNotClippedByOverflowAncestor` | 沿祖先链穿透 Shadow DOM，严格遵守 CSS `fixed` 与 **`absolute`（跳过中间 `static` 祖先）** 包含块规则计算可见面积 `>= 95%`；可选 `checkOcclusion` | 弹层/菜单被祖先 `overflow-hidden` 或 `transform`/`will-change` 包含块裁切，且不误伤跳出包含块的 `absolute` 浮层 |
-| `assertNotObscured` | 基于 `document.elementsFromPoint` 对元素中心及 4 个内缩角点采样，检测高 `z-index` 兄弟节点或透明遮罩覆盖 | 元素在 DOM 里完全可见、未被裁切，但实际被全屏遮罩或邻近浮层物理挡住点不到 |
-| `measureElementContrast` / `assertElementContrastAA` | 通过 1×1 Canvas 2D 原生解码 `oklch()`/`color-mix()`/`lab()` 等现代 CSS 颜色，**沿祖先链累乘 `opacity`**，并依据 `colorScheme` / 系统暗色偏好选择亮/暗底色计算 WCAG 2.1（正文 `>= 4.5:1` / 大字控件 `>= 3.0:1`） | 现代 Tailwind v4 / CSS 变量主题下对比度探针失效或透明背景误判 |
+| `assertNotClippedByOverflowAncestor` | 沿祖先链穿透 Shadow DOM，严格遵守 CSS `fixed` 与 **`absolute`（跳过中间 `static` 祖先）** 包含块规则计算可见面积 `>= 95%`；支持 `contain: paint` 与 `checkViewport: false` 长页面模式 | 弹层/菜单被祖先 `overflow-hidden` 或 `transform`/`contain` 包含块裁切，且不误伤长页面折叠线下方正常控件 |
+| `assertNotObscured` | 基于 `document.elementsFromPoint` 对元素中心及 4 个内缩角点采样（中心点被挡或遮挡比例 `>= 40%` 即阻断） | 元素在 DOM 里可见，但落入父背景之后（`z-index: -1`）或被兄弟/全屏遮罩挡住 |
+| `measureElementContrast` / `assertElementContrastAA` | 通过 1×1 Canvas 2D 原生解码 `oklch()`/`color-mix()`/`lab()` 等现代 CSS 颜色，**按真实 CSS stacking 离屏合成每层 `opacity`** 并计算 WCAG 2.1（正文 `>= 4.5:1` / 大字控件 `>= 3.0:1`） | 现代 Tailwind v4 主题或半透明禁用按钮（如 `disabled:opacity-50`）对比度失效或透明背景假绿 |
 | `assertNoOverlap` / `assertSiblingsNoOverlap` | 检测悬浮控件与输入区、或兄弟节点矩形交集 `<= 1px` | 悬浮按钮压住输入框、角标与标题相互打架 |
 | `assertWithinViewport` | 断言浮层四边全部处于当前视口内（偏差 `<= 2px`） | 右下角菜单、Tooltip 掉出屏幕边界 |
 | `assertNoHorizontalOverflow` | 检查页面或指定容器 `scrollWidth - clientWidth <= 2px` | 超长不换行 URL 或窄分屏撑出横向滚动条 |

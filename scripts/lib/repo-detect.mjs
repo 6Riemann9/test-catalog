@@ -1,9 +1,10 @@
 /**
  * 多技术栈仓库侦察与测试资产精准分类引擎。
  * 特性：
- * - 使用 git ls-files 全量无截断扫描（非 git 仓库回退 20,000 文件 DFS）
- * - 按 lockfile/packageManager 字段识别 npm / pnpm / yarn / bun
- * - 精准区分 Angular/NestJS/Vitest 的 *.spec.ts 单测与 Playwright/Cypress E2E
+ * - git ls-files 全量无截断枚举（支持中文路径）
+ * - 解析 playwright.config testDir，踢出 e2e/helpers 等非测试辅助文件，精确识别 *.cy.* 与自定义 fixture spec
+ * - 剔除 :watch / :ui / dev / 写盘 format 等阻塞或改码脚本
+ * - 识别 tsconfig.json、Svelte/Astro/Solid/Nuxt/Tauri，并感知子目录 Go/Python/Java 模块路径
  */
 
 import { execFileSync } from "node:child_process";
@@ -28,16 +29,18 @@ const FALLBACK_IGNORED_DIRS = new Set([
 ]);
 
 const E2E_PATH_RE = /(^|\/)(?:e2e|playwright|cypress|integration[-_]e2e)\//i;
-const E2E_EXT_RE = /\.e2e\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
+const E2E_EXT_RE = /\.(?:e2e|cy)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const E2E_CONTENT_RE =
   /@playwright\/test|from\s+["']playwright["']|require\(\s*["'](?:playwright|@playwright\/test|cypress|puppeteer)["']\s*\)|\bcy\.(?:visit|get|intercept|request)\s*\(|webdriverio/i;
 
+const JS_TEST_NAME_RE = /\.(?:test|spec|e2e|cy)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
+const PY_TEST_NAME_RE = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_(?:test|e2e)\.py)$/i;
+const GO_DART_TEST_NAME_RE = /_test\.(?:go|dart)$/i;
+const HELPER_FILE_RE =
+  /(?:^|\/)(?:helpers?|fixtures?|utils?|setup|teardown|global[-_]setup|global[-_]teardown|page[-_]objects?)\.[^/.]+$/i;
+
 /**
  * 安全执行外部只读命令（避免 shell 字符串拼接风险）
- * @param {string} bin 可执行程序名
- * @param {string[]} args 参数列表
- * @param {string} cwd 工作目录
- * @returns {string} 标准输出（失败返回空串）
  */
 export function tryExecFile(bin, args, cwd) {
   try {
@@ -54,8 +57,6 @@ export function tryExecFile(bin, args, cwd) {
 
 /**
  * 安全读取 JSON 文件
- * @param {string} filePath 文件绝对路径
- * @returns {any | null} 解析结果
  */
 export function readJsonSafe(filePath) {
   try {
@@ -67,9 +68,6 @@ export function readJsonSafe(filePath) {
 
 /**
  * 检测项目包管理器（优先 packageManager 字段，其次 lockfile）
- * @param {string} repoDir 仓库根目录
- * @param {Record<string, any> | null} rootPkg 根 package.json 对象
- * @returns {"pnpm" | "yarn" | "bun" | "npm"} 包管理器标识
  */
 export function detectPackageManager(repoDir, rootPkg) {
   const pmField = typeof rootPkg?.packageManager === "string" ? rootPkg.packageManager.toLowerCase() : "";
@@ -88,10 +86,6 @@ export function detectPackageManager(repoDir, rootPkg) {
 
 /**
  * 根据包管理器与子包相对目录拼接正确的脚本运行命令
- * @param {"pnpm" | "yarn" | "bun" | "npm"} pm 包管理器
- * @param {string} prefixDir 相对仓库根的目录（"." 表示根目录）
- * @param {string} scriptName package.json scripts 键名
- * @returns {string} 可直接运行的命令串
  */
 export function formatPkgScriptCmd(pm, prefixDir, scriptName) {
   const isRoot = !prefixDir || prefixDir === ".";
@@ -105,12 +99,6 @@ export function formatPkgScriptCmd(pm, prefixDir, scriptName) {
   return `npm --prefix ${prefixDir} ${action}`;
 }
 
-/**
- * 回退目录遍历（非 Git 仓库或 git 不可用时启用，默认上限 20,000 文件）
- * @param {string} rootDir 仓库根目录
- * @param {number} maxFiles 最大文件数上限
- * @returns {string[]} 规范化后的 POSIX 相对路径数组
- */
 function walkFilesFallback(rootDir, maxFiles = 20000) {
   const results = [];
   const stack = [rootDir];
@@ -138,10 +126,7 @@ function walkFilesFallback(rootDir, maxFiles = 20000) {
 }
 
 /**
- * 枚举仓库有效文件清单：优先使用 git ls-files（含未跟踪文件且自动遵守 .gitignore），无硬性 3000 截断
- * @param {string} repoDir 仓库根目录
- * @param {number} maxFallbackFiles 非 Git 目录回退上限
- * @returns {{ files: string[], mode: "git" | "fs" }} 文件列表及枚举模式
+ * 枚举仓库有效文件清单：优先使用 git ls-files（含未跟踪文件且自动遵守 .gitignore）
  */
 export function enumerateRepoFiles(repoDir, maxFallbackFiles = 20000) {
   const inside = tryExecFile("git", ["rev-parse", "--is-inside-work-tree"], repoDir);
@@ -164,18 +149,12 @@ export function enumerateRepoFiles(repoDir, maxFallbackFiles = 20000) {
         .sort();
       return { files, mode: "git" };
     } catch {
-      // git 命令异常时安全回退文件系统扫描
+      // git 异常时回退文件系统扫描
     }
   }
   return { files: walkFilesFallback(repoDir, maxFallbackFiles), mode: "fs" };
 }
 
-/**
- * 读取文件头部分片（用于按导入库精确判定 *.spec.ts 归属 E2E 还是单元测试）
- * @param {string} absPath 绝对路径
- * @param {number} maxBytes 最大读取字节数
- * @returns {string} UTF-8 片段
- */
 function readFileHeadSafe(absPath, maxBytes = 1536) {
   try {
     const fd = fs.openSync(absPath, "r");
@@ -192,29 +171,68 @@ function readFileHeadSafe(absPath, maxBytes = 1536) {
 }
 
 /**
- * 精确将测试文件分类为 E2E Spec 与 单元/集成测试（杜绝将 Angular/NestJS/Vitest 的 *.spec.ts 误算为 E2E）
- * @param {string} repoDir 仓库根目录
- * @param {string[]} files 仓库相对路径列表
- * @returns {{ e2eSpecs: string[], unitTests: string[] }} 分类结果
+ * 从 playwright.config.* 轻解析自定义 testDir 目录列表
+ */
+function extractPlaywrightTestDirs(repoDir, files) {
+  const dirs = [];
+  const configs = files.filter((f) =>
+    /(?:^|\/)playwright\.config\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(f)
+  );
+  for (const cfg of configs) {
+    const body = readFileHeadSafe(path.join(repoDir, cfg), 4096);
+    const cfgDir = path.posix.dirname(cfg);
+    for (const m of body.matchAll(/testDir\s*:\s*["'`]([^"'`]+)["'`]/g)) {
+      const joined = path.posix.normalize(
+        cfgDir === "." ? m[1] : path.posix.join(cfgDir, m[1])
+      );
+      const clean = joined.replace(/^\.\//, "").replace(/\/+$/, "");
+      if (clean && clean !== ".") dirs.push(clean);
+    }
+  }
+  return [...new Set(dirs)];
+}
+
+/**
+ * 精确将测试文件分类为 E2E Spec 与单元/集成测试：
+ * - 绝不把 e2e/helpers.ts、e2e/global-setup.ts、page-objects 或 .d.ts 误判为可运行 Spec
+ * - 支持自定义 Playwright testDir 下的 *.spec.* 与任意 *.cy.*
  */
 export function classifyTestFiles(repoDir, files) {
   const e2eSpecs = [];
   const unitTests = [];
+  const customE2eDirs = extractPlaywrightTestDirs(repoDir, files);
+
+  const isInCustomE2eDir = (rel) =>
+    customE2eDirs.some((dir) => rel === dir || rel.startsWith(`${dir}/`));
 
   for (const rel of files) {
     const base = path.posix.basename(rel);
+    if (/\.d\.ts$/i.test(base)) continue;
 
-    // 1. 明确处于 E2E 目录或带有 .e2e. 标记
+    // 1. 明确处于 E2E 测试命名且在 E2E 目录或带 .e2e./.cy. 标记
+    const isJsTestName = JS_TEST_NAME_RE.test(base);
+    const isPyE2eName = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_e2e\.py)$/i.test(rel);
+    const isExplicitTestName =
+      isJsTestName ||
+      PY_TEST_NAME_RE.test(rel) ||
+      GO_DART_TEST_NAME_RE.test(base) ||
+      /(?:Tests?|Spec)\.(?:java|kt|cs|swift)$/.test(base);
+
+    // 仅对非标准测试后缀的辅助文件执行过滤，绝不误吞 tests/utils.test.ts、tests/helpers.spec.ts 等真实测试
+    if (!isExplicitTestName && (HELPER_FILE_RE.test(rel) || /(?:^|\/)page[-_]?objects?\//i.test(rel))) {
+      continue;
+    }
+
     if (
-      (E2E_PATH_RE.test(rel) && /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py)$/i.test(base)) ||
       E2E_EXT_RE.test(base) ||
-      /_e2e\.py$/i.test(base)
+      /_e2e\.py$/i.test(base) ||
+      ((E2E_PATH_RE.test(rel) || isInCustomE2eDir(rel)) && (isJsTestName || isPyE2eName))
     ) {
       e2eSpecs.push(rel);
       continue;
     }
 
-    // 2. *.spec.* 文件：读文件头检查是否真实导入了 Playwright / Cypress / Puppeteer / WebdriverIO
+    // 2. 非 E2E 目录的 *.spec.*：读文件头判断真实依赖
     if (/\.spec\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(base)) {
       const head = readFileHeadSafe(path.join(repoDir, rel));
       if (E2E_CONTENT_RE.test(head)) {
@@ -242,9 +260,6 @@ export function classifyTestFiles(repoDir, files) {
 
 /**
  * 全量盘点目标仓库技术栈、可用门禁命令、CI 工作流与存量测试资产
- * @param {string} repoDir 目标仓库路径
- * @param {string | null} [customName] 自定义项目名称
- * @returns {Record<string, any>} 结构化仓库资产画像
  */
 export function detectRepoAssets(repoDir, customName = null) {
   const absRepo = path.resolve(repoDir);
@@ -285,13 +300,21 @@ export function detectRepoAssets(repoDir, customName = null) {
   const commands = { l0Static: [], l1l2Unit: [], l3E2e: [], smokeBuild: [] };
   const jsRunners = new Set();
 
+  if (files.some((f) => /(?:^|\/)tsconfig(?:\.[^.]+)?\.json$/i.test(f))) {
+    stacks.add("TypeScript");
+  }
+  if (files.some((f) => /\.cy\.(?:ts|tsx|js|jsx)$/i.test(f))) {
+    stacks.add("Cypress E2E");
+    jsRunners.add("cypress");
+  }
+
   for (const relPkg of pkgFiles) {
     const pkg = readJsonSafe(path.join(absRepo, relPkg));
     if (!pkg) continue;
     const prefixDir = path.posix.dirname(relPkg);
     const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
 
-    if (allDeps.electron) stacks.add("Electron Desktop");
+    if (allDeps.electron || allDeps["@tauri-apps/api"]) stacks.add("Desktop UI");
     if (allDeps["@playwright/test"] || allDeps.playwright) {
       stacks.add("Playwright E2E");
       jsRunners.add("playwright");
@@ -300,7 +323,18 @@ export function detectRepoAssets(repoDir, customName = null) {
       stacks.add("Cypress E2E");
       jsRunners.add("cypress");
     }
-    if (allDeps.react || allDeps.next || allDeps.vue || allDeps.vite || allDeps["@angular/core"]) {
+    if (
+      allDeps.react ||
+      allDeps.next ||
+      allDeps.vue ||
+      allDeps.vite ||
+      allDeps["@angular/core"] ||
+      allDeps.svelte ||
+      allDeps["@sveltejs/kit"] ||
+      allDeps.astro ||
+      allDeps["solid-js"] ||
+      allDeps.nuxt
+    ) {
       stacks.add("Frontend Web UI");
     }
     if (allDeps.typescript) stacks.add("TypeScript");
@@ -318,18 +352,41 @@ export function detectRepoAssets(repoDir, customName = null) {
 
     const scripts = pkg.scripts || {};
     for (const [k, v] of Object.entries(scripts)) {
+      const kLower = k.toLowerCase();
+      const vLower = String(v || "").toLowerCase();
+      const combined = `${kLower} ${vLower}`;
+
+      // 彻底排除阻塞式交互模式与开发预览脚本（watch / ui / open / dev / serve）
+      if (
+        /(?::|-|\s)(?:watch|ui|open)\b/.test(kLower) ||
+        /--watch\b|--ui\b|cypress\s+open/.test(vLower) ||
+        /^(?:dev|serve|start|preview)(?::|$|-)/.test(kLower)
+      ) {
+        continue;
+      }
+
       const cmdStr = formatPkgScriptCmd(packageManager, prefixDir, k);
-      const lower = `${k} ${v}`.toLowerCase();
-      if (/node\s+--test/.test(lower)) {
+      if (/node\s+--test|run-tests\.mjs/.test(vLower)) {
         jsRunners.add("node-test");
       }
-      if (/e2e|playwright|cypress/.test(lower)) {
+
+      if (/e2e|playwright|cypress/.test(combined)) {
         commands.l3E2e.push(cmdStr);
-      } else if (/^(?:smoke|build|pack|package)(?::|$|-)/.test(k.toLowerCase())) {
+      } else if (/^(?:smoke|build|pack|package)(?::|$|-)/.test(kLower)) {
         commands.smokeBuild.push(cmdStr);
-      } else if (/^(?:check|lint|typecheck|format|fmt)(?::|$|-)/.test(k.toLowerCase())) {
-        commands.l0Static.push(cmdStr);
-      } else if (/^test(?::|$|-)|bench|eval/.test(k.toLowerCase())) {
+      } else if (/^(?:format|fmt)(?::|$|-)/.test(kLower)) {
+        // format 脚本仅在只读校验模式（--check / --verify）才纳入 L0 门禁，严禁把 prettier --write 塞进门禁
+        if (/--check|--verify|\bcheck\b/.test(vLower)) {
+          commands.l0Static.push(cmdStr);
+        }
+      } else if (/^(?:check|lint|typecheck)(?::|$|-)/.test(kLower)) {
+        // 若 check 脚本本身已经捆绑全量 test，则归入 l1l2Unit 而非轻量 l0Static
+        if (/\b(?:npm\s+test|vitest|jest|node\s+--test)\b/.test(vLower)) {
+          commands.l1l2Unit.push(cmdStr);
+        } else {
+          commands.l0Static.push(cmdStr);
+        }
+      } else if (/^(?:test|bench|eval)(?::|$|-)/.test(kLower)) {
         commands.l1l2Unit.push(cmdStr);
       }
     }
@@ -349,21 +406,45 @@ export function detectRepoAssets(repoDir, customName = null) {
     files.some((f) => /^test_.*\.py$|_test\.py$/i.test(path.posix.basename(f)))
   ) {
     stacks.add("Python");
-    commands.l1l2Unit.push("pytest");
-  }
-
-  if (goMods.length > 0) {
-    stacks.add("Go");
-    commands.l0Static.push("go vet ./...");
-    commands.l1l2Unit.push("go test ./...");
-  }
-
-  if (javaMarkers.length > 0) {
-    stacks.add("Java / Kotlin");
-    if (javaMarkers.some((f) => f.endsWith("pom.xml"))) {
-      commands.l1l2Unit.push("mvn test");
+    const pyDirs = [
+      ...new Set(
+        pyMarkers.map((p) => path.posix.dirname(p)).filter((d) => d !== ".")
+      )
+    ];
+    if (pyMarkers.some((p) => path.posix.dirname(p) === ".") || pyDirs.length === 0) {
+      commands.l1l2Unit.push("pytest");
     } else {
-      commands.l1l2Unit.push("./gradlew test");
+      for (const dir of pyDirs) commands.l1l2Unit.push(`pytest ${dir}`);
+    }
+  }
+
+  for (const relGo of goMods) {
+    stacks.add("Go");
+    const goDir = path.posix.dirname(relGo);
+    if (goDir === ".") {
+      commands.l0Static.push("go vet ./...");
+      commands.l1l2Unit.push("go test ./...");
+    } else {
+      commands.l0Static.push(`go -C ${goDir} vet ./...`);
+      commands.l1l2Unit.push(`go -C ${goDir} test ./...`);
+    }
+  }
+
+  for (const relJava of javaMarkers) {
+    stacks.add("Java / Kotlin");
+    const jDir = path.posix.dirname(relJava);
+    if (relJava.endsWith("pom.xml")) {
+      commands.l1l2Unit.push(jDir === "." ? "mvn test" : `mvn -f ${relJava} test`);
+    } else {
+      const hasBat = files.some((f) => f === (jDir === "." ? "gradlew.bat" : `${jDir}/gradlew.bat`));
+      const hasSh = files.some((f) => f === (jDir === "." ? "gradlew" : `${jDir}/gradlew`));
+      const gradleBin =
+        process.platform === "win32" && hasBat
+          ? "gradlew.bat"
+          : hasSh
+            ? "./gradlew"
+            : "gradle";
+      commands.l1l2Unit.push(jDir === "." ? `${gradleBin} test` : `${gradleBin} -p ${jDir} test`);
     }
   }
 
@@ -391,7 +472,7 @@ export function detectRepoAssets(repoDir, customName = null) {
 
   const hasGuiStack =
     stacks.has("Frontend Web UI") ||
-    stacks.has("Electron Desktop") ||
+    stacks.has("Desktop UI") ||
     stacks.has("Playwright E2E") ||
     stacks.has("Cypress E2E") ||
     stacks.has("Flutter / Dart");

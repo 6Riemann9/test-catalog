@@ -1,14 +1,16 @@
 /**
  * Markdown 表格与安全占位符解析工具模块。
- * 彻底消除尖括号误杀、竖线转义错位与根目录路径漏检问题。
+ * 特性：
+ * - {{TODO:...}} 专用占位符判定，不误杀尖括号技术文本
+ * - 严格反引号配对与奇偶反斜杠转义切分（正确处理 \\| 与未闭合 `）
+ * - 支持 GFM 单横杠分隔行 |-|
+ * - 支持 Unicode 中文路径、全角标点与标准文档单文件名死链提取
  */
 
-/** 专用模板待填占位符正则，仅匹配 {{TODO}} 或 {{TODO: 说明}}，避免误伤 HTML/泛型标签 */
+/** 专用模板待填占位符正则，仅匹配 {{TODO}} 或 {{TODO: 说明}} */
 export const TODO_PLACEHOLDER_RE = /\{\{TODO(?::[^}\r\n]{0,80})?\}\}/;
 
-/**
- * 常见根目录单文件配置/源码文件名正则（即使路径不含斜杠也需纳入死链校验）
- */
+/** 根目录常见配置与治理文档单文件名白名单 */
 const ROOT_FILE_NAMES = new Set([
   "package.json",
   "tsconfig.json",
@@ -25,19 +27,24 @@ const ROOT_FILE_NAMES = new Set([
   "Package.swift",
   "pubspec.yaml",
   "Makefile",
-  "Dockerfile"
+  "Dockerfile",
+  "TEST-CATALOG.md",
+  "MANUAL-QA-SIGNOFF.md",
+  "BUG-AUDIT-LEDGER.md",
+  "test-catalog.config.json"
 ]);
 
 const ROOT_CONFIG_RE =
   /^(?:playwright|vitest|jest|eslint|prettier|tailwind|vite|next|nuxt|svelte|astro)\.config\.(?:ts|tsx|mts|cts|mjs|cjs|js)$/i;
 
 const ROOT_TEST_FILE_RE =
-  /^(?:[A-Za-z0-9_.-]+\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)|test_[A-Za-z0-9_.-]+\.py|[A-Za-z0-9_.-]+_(?:test|e2e)\.(?:py|go)|[A-Za-z0-9_.-]+_test\.dart)$/i;
+  /^(?:[\p{L}\p{N}_.-]+\.(?:test|spec|e2e|cy)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)|test_[\p{L}\p{N}_.-]+\.py|[\p{L}\p{N}_.-]+_(?:test|e2e)\.(?:py|go)|[\p{L}\p{N}_.-]+_test\.dart)$/iu;
 
 const SUBPATH_TOKEN_RE =
-  /(?:^|[\s`(\[,，、])([A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)+\.(?:ts|tsx|mts|cts|mjs|cjs|js|jsx|py|rs|go|java|kt|cs|swift|dart|sh|ps1|md|yml|yaml|json|toml|ini))(?:#[^\s`\])）,，、]*)?/g;
+  /(?:^|[\s`(\[,，、：:（【《])([\p{L}\p{N}_.@-]+(?:\/[\p{L}\p{N}_.@-]+)+\.(?:ts|tsx|mts|cts|mjs|cjs|js|jsx|py|rs|go|java|kt|cs|swift|dart|sh|ps1|md|yml|yaml|json|toml|ini))(?:#[^\s`\])）,，、：:）】》|]*)?/gu;
 
-const BARE_TOKEN_RE = /(?:^|[\s`(\[,，、])([A-Za-z0-9_.-]+(?:#[^\s`\])）,，、]*)?)(?=$|[\s`)\],，、|])/g;
+const BARE_TOKEN_RE =
+  /(?:^|[\s`(\[,，、：:（【《])([\p{L}\p{N}_.-]+(?:#[^\s`\])）,，、：:）】》|]*)?)(?=$|[\s`)\],，、：:）】》|])/gu;
 
 /**
  * 检测文本中是否包含未替换的 {{TODO:...}} 模板占位符
@@ -49,7 +56,7 @@ export function hasPlaceholder(text) {
 }
 
 /**
- * 去除字段首尾成对或单个反引号及前后空白
+ * 去除字段首尾空白以及成对或单个外层反引号
  * @param {string | null | undefined} value 原始单元格内容
  * @returns {string} 清理后的文本
  */
@@ -59,7 +66,8 @@ export function stripBackticks(value) {
 
 /**
  * 状态机式解析单行 Markdown 表格行：
- * 正确跳过反引号 code span 内部的 "|"（如 `a || b`）以及转义竖线 "\|"。
+ * - 两遍反引号扫描：优先配对不跨 "|" 的同列代码片段，再配对剩余跨 "|" 的代码片段，彻底防止单个孤立反引号吞并后续列
+ * - 正确识别转义序列 \\ 与 \|（奇偶反斜杠严格区分，不再吞并 \\|）
  * @param {string} line Markdown 单行文本
  * @returns {string[] | null} 若不是表格行返回 null，否则返回各单元格文本数组
  */
@@ -68,41 +76,87 @@ export function splitTableRow(line) {
   const trimmed = line.trim();
   if (!trimmed.startsWith("|")) return null;
 
+  // 先标记所有被反引号合法包裹的索引区间 [start, end]
+  const protectedRanges = [];
+  const usedTickIndices = new Set();
+
+  // 第一步：先在未保护的同一段（不跨越未转义 "|"）内配对反引号
+  const tickTokens = [];
+  for (let i = 1; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "`") {
+      let len = 1;
+      while (i + len < trimmed.length && trimmed[i + len] === "`") len += 1;
+      tickTokens.push({ start: i, end: i + len - 1, len });
+      i += len - 1;
+    }
+  }
+
+  const hasUnescapedPipeBetween = (fromIdx, toIdx) => {
+    for (let k = fromIdx; k < toIdx; k += 1) {
+      if (trimmed[k] === "\\") {
+        k += 1;
+        continue;
+      }
+      if (trimmed[k] === "|") return true;
+    }
+    return false;
+  };
+
+  // Pass 1：仅配对中间不含 "|" 的反引号对（例如 `TC-02`、`R0`）
+  for (let a = 0; a < tickTokens.length; a += 1) {
+    if (usedTickIndices.has(a)) continue;
+    const open = tickTokens[a];
+    for (let b = a + 1; b < tickTokens.length; b += 1) {
+      if (usedTickIndices.has(b)) continue;
+      const close = tickTokens[b];
+      if (hasUnescapedPipeBetween(open.end + 1, close.start)) break;
+      if (close.len === open.len) {
+        usedTickIndices.add(a);
+        usedTickIndices.add(b);
+        protectedRanges.push([open.start, close.end]);
+        break;
+      }
+    }
+  }
+
+  // Pass 2：剩余反引号若仍有成对相同长度，允许跨 "|" 配对（例如 `a || b`）
+  for (let a = 0; a < tickTokens.length; a += 1) {
+    if (usedTickIndices.has(a)) continue;
+    const open = tickTokens[a];
+    for (let b = a + 1; b < tickTokens.length; b += 1) {
+      if (usedTickIndices.has(b)) continue;
+      const close = tickTokens[b];
+      if (close.len === open.len) {
+        usedTickIndices.add(a);
+        usedTickIndices.add(b);
+        protectedRanges.push([open.start, close.end]);
+        break;
+      }
+    }
+  }
+
+  const isInsideProtectedCode = (idx) =>
+    protectedRanges.some(([s, e]) => idx >= s && idx <= e);
+
   const cells = [];
   let cur = "";
-  let inCodeTickLen = 0;
   let endedWithPipe = false;
 
   for (let i = 1; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
+    const inCode = isInsideProtectedCode(i);
 
-    // 统计连续反引号，用于精准闭合行内代码片段
-    if (ch === "`") {
-      let tickCount = 1;
-      while (i + tickCount < trimmed.length && trimmed[i + tickCount] === "`") {
-        tickCount += 1;
+    if (!inCode && ch === "\\") {
+      const next = trimmed[i + 1];
+      if (next === "\\" || next === "|") {
+        cur += next;
+        i += 1;
+        endedWithPipe = false;
+        continue;
       }
-      cur += "`".repeat(tickCount);
-      if (inCodeTickLen === 0) {
-        inCodeTickLen = tickCount;
-      } else if (inCodeTickLen === tickCount) {
-        inCodeTickLen = 0;
-      }
-      i += tickCount - 1;
-      endedWithPipe = false;
-      continue;
     }
 
-    // 处理反斜杠转义竖线 \|
-    if (inCodeTickLen === 0 && ch === "\\" && trimmed[i + 1] === "|") {
-      cur += "|";
-      i += 1;
-      endedWithPipe = false;
-      continue;
-    }
-
-    // 在代码片段外部遇到未转义的 "|" 时切分单元格
-    if (inCodeTickLen === 0 && ch === "|") {
+    if (!inCode && ch === "|") {
       cells.push(cur.trim());
       cur = "";
       endedWithPipe = true;
@@ -113,7 +167,6 @@ export function splitTableRow(line) {
     endedWithPipe = false;
   }
 
-  // 若行尾不是以未转义的 "|" 收尾（或有尾部内容），保留最后一列
   if (!endedWithPipe || cur.trim().length > 0) {
     cells.push(cur.trim());
   }
@@ -122,16 +175,16 @@ export function splitTableRow(line) {
 }
 
 /**
- * 判断解析后的单元格数组是否为 Markdown 表格分隔行（例如 |---|:---:|）
+ * 判断解析后的单元格数组是否为 GFM Markdown 表格分隔行（兼容单横杠 |-| 与对齐符 |:---|）
  * @param {string[] | null} cells 单元格数组
  * @returns {boolean} 是否为分隔行
  */
 export function isSeparatorRow(cells) {
-  return Array.isArray(cells) && cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+  return Array.isArray(cells) && cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c));
 }
 
 /**
- * 从单元格或描述文本中提取仓库路径 token（兼容子目录路径与根目录单文件），自动排除 URL 与邮箱
+ * 从单元格或描述文本中提取仓库路径 token（兼容 Unicode 中文目录、全角标点与根目录标准文件）
  * @param {string | null | undefined} text 原始文本
  * @returns {string[]} 去重后的相对路径列表
  */
@@ -139,7 +192,6 @@ export function extractPathTokens(text) {
   if (!text) return [];
   const normalized = String(text)
     .replace(/\\/g, "/")
-    // 剔除 HTTP(S) URL 与邮箱，避免把外链路径当成仓库文件
     .replace(/https?:\/\/[^\s`\])>]+/gi, " ")
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, " ");
 

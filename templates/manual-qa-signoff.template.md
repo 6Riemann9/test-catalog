@@ -37,7 +37,7 @@
 
 ## 三、Time-Boxed 探索性漫游记录（SBTM Session Charter）
 
-> 每次发版前至少执行 1–2 个 30 分钟聚焦漫游（参照 `references/manual-and-exploratory-playbook.md`）。
+> 每次发版前至少执行 1–2 个 30 分钟聚焦漫游。可选人格：`Saboteur 破坏者`（逆向中断与竞态）/ `Bad-Neighborhood 老城区`（历史高频 Bug 模块连招）/ `Garbage-Collector 垃圾回收`（逆序翻删空态与异常导入）/ `Obsessive 强迫症`（连击重复短消息与反复开关）/ `All-Nighter 通宵值班`（大数据集长跑与资源泄漏）。
 
 | 会话编号 | 漫游人格（Tour） | 聚焦目标模块 | 时长 | 发现新 Bug / 疑点（附截图/复现步骤） | 是否需补入自动化目录 |
 |---|---|---|---|---|---|

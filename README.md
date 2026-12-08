@@ -1,4 +1,4 @@
-# test-catalog (v2.0)
+# test-catalog (v2.1)
 
 面向工程与 AI Agent 项目的 **代码即目录（Code-as-Catalog）、4 模态测试路由与反假绿 QA 治理体系** Skill 套件。
 
@@ -49,8 +49,8 @@ node ~/.agents/skills/test-catalog/scripts/scaffold-catalog.mjs --repo . --json
 # 轻量初始化（默认 minimal 仅建目录与签核单，full 模式附带缺陷台账模板）
 node ~/.agents/skills/test-catalog/scripts/scaffold-catalog.mjs --repo . --out docs/testing --mode minimal
 
-# 按当前 Git 变更精确挑选 T0 验证命令
-node ~/.agents/skills/test-catalog/scripts/select-tests.mjs --repo . --tier T0
+# 按当前 Git 变更精确挑选 T0 验证命令（追加 --run 可直接顺序执行并透传退出码）
+node ~/.agents/skills/test-catalog/scripts/select-tests.mjs --repo . --tier T0 --run
 
 # 从测试代码注解同步自动化目录
 node ~/.agents/skills/test-catalog/scripts/sync-catalog.mjs --repo . --catalog docs/testing/TEST-CATALOG.md
@@ -86,7 +86,7 @@ import {
 
 ## 运行 Skill 自身校验
 
-本仓库自身遵循零污染与全自测铁律（Node.js `>= 20` 即可运行 CLI，`Node >= 24` 支持直接跑 TS 资源自测）：
+本仓库自身遵循零污染与全自测铁律（Node.js `>= 20` 运行全套 CLI 脚本测试，Node.js `>= 24` 额外自动执行 TS 资源原文件自测）：
 
 ```bash
 npm run typecheck

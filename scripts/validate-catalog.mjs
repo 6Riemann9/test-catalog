@@ -2,11 +2,11 @@
 /**
  * 测试目录、缺陷台账与人工签核单严格门禁校验 CLI。
  * 特性：
- * - 使用 {{TODO:...}} 专用占位符判定，彻底避免 <script> / Promise<void> 等误杀
- * - 状态机式表格切分，兼容转义 \| 与行内代码 `a || b`
- * - 显式状态列与字段解析，消除自由描述词含 "closed" 误关闭漏洞
- * - 统一健康分算法，支持 --config 自定义权重，且空台账在 --strict/--release 报 INCOMPLETE
- * - 支持 --release 发版强门禁：PENDING 或未勾完签核单必阻断
+ * - 值参数缺失或误传紧邻选项（如 --catalog --strict）直接报错拦截
+ * - --strict / --release 扫描全文非代码块 {{TODO:...}} 占位符，绝不放过非表格区域
+ * - 围栏代码块状态机 + 取消 25 行硬截断 + §1.1 过滤 N/A/Fail 假盘点
+ * - 汇总表带有效 ID 但其他列未填时既报错又照常计入活跃扣分，绝不吞缺陷
+ * - --release 下 PENDING / BLOCK / INCOMPLETE / 全 N/A 签核单一律返回非零退出码
  */
 
 import fs from "node:fs";
@@ -21,6 +21,32 @@ import {
 import { computeHealthScore, EVIDENCE_TAGS, loadScoringConfig } from "./lib/scoring.mjs";
 
 const CLOSED_STATUS_RE = /^(?:已修复|已关闭|已豁免|FIXED|CLOSED|RESOLVED|WAIVED)$/i;
+const NOT_EXECUTED_RESULT_RE = /^(?:N\/A|TBD|SKIPPED|PENDING|未执行|未跑|跳过|待定|[-—]+)$/i;
+
+/**
+ * 准确判定 §1.1 证据链盘点结果是否为真正失败（绝不误杀 "27 passed / 0 failed" 或 "0 errors"）
+ */
+function isFailedEvidenceResult(text) {
+  if (!text) return false;
+  if (/[1-9]\d*\s*(?:failed|failures?|errors?)\b/i.test(text)) return true;
+  if (/[1-9]\d*\s*个?(?:失败|错误|不通过)/.test(text)) return true;
+  const withoutZeroCounters = text
+    .replace(/\b0\s*(?:failed|failures?|errors?)\b/gi, " ")
+    .replace(/\b0\s*个?(?:失败|错误|不通过)/g, " ");
+  return /(?:^|\b)(?:fail|failed|error)(?:\b|$)|失败|不通过/i.test(withoutZeroCounters);
+}
+
+/**
+ * 安全读取选项后续值，禁止把相邻的 --flag 误吞为路径参数
+ */
+function readFlagValue(argv, index, flagName) {
+  const next = argv[index + 1];
+  if (!next || next.startsWith("-")) {
+    console.error(`Missing or invalid value for ${flagName} (got "${next || ""}")`);
+    process.exit(1);
+  }
+  return next;
+}
 
 /**
  * 解析 CLI 参数
@@ -44,17 +70,32 @@ function parseArgs(argv) {
     else if (token === "--release") args.release = true;
     else if (token === "--fail-on-block") args.failOnBlock = true;
     else if (token === "--json") args.json = true;
-    else if (token === "--catalog" && argv[i + 1]) args.catalog = argv[++i];
-    else if (token.startsWith("--catalog=")) args.catalog = token.slice("--catalog=".length);
-    else if (token === "--ledger" && argv[i + 1]) args.ledger = argv[++i];
-    else if (token.startsWith("--ledger=")) args.ledger = token.slice("--ledger=".length);
-    else if (token === "--signoff" && argv[i + 1]) args.signoff = argv[++i];
-    else if (token.startsWith("--signoff=")) args.signoff = token.slice("--signoff=".length);
-    else if (token === "--repo" && argv[i + 1]) args.repo = argv[++i];
-    else if (token.startsWith("--repo=")) args.repo = token.slice("--repo=".length);
-    else if (token === "--config" && argv[i + 1]) args.config = argv[++i];
-    else if (token.startsWith("--config=")) args.config = token.slice("--config=".length);
-    else if (token === "-h" || token === "--help") {
+    else if (token === "--catalog") {
+      args.catalog = readFlagValue(argv, i, "--catalog");
+      i += 1;
+    } else if (token.startsWith("--catalog=")) {
+      args.catalog = token.slice("--catalog=".length);
+    } else if (token === "--ledger") {
+      args.ledger = readFlagValue(argv, i, "--ledger");
+      i += 1;
+    } else if (token.startsWith("--ledger=")) {
+      args.ledger = token.slice("--ledger=".length);
+    } else if (token === "--signoff") {
+      args.signoff = readFlagValue(argv, i, "--signoff");
+      i += 1;
+    } else if (token.startsWith("--signoff=")) {
+      args.signoff = token.slice("--signoff=".length);
+    } else if (token === "--repo") {
+      args.repo = readFlagValue(argv, i, "--repo");
+      i += 1;
+    } else if (token.startsWith("--repo=")) {
+      args.repo = token.slice("--repo=".length);
+    } else if (token === "--config") {
+      args.config = readFlagValue(argv, i, "--config");
+      i += 1;
+    } else if (token.startsWith("--config=")) {
+      args.config = token.slice("--config=".length);
+    } else if (token === "-h" || token === "--help") {
       console.log(
         "Usage: node validate-catalog.mjs [--catalog <path>] [--ledger <path>] [--signoff <path>] [--repo <dir>] [--config <json>] [--strict] [--release] [--fail-on-block] [--json]"
       );
@@ -74,6 +115,26 @@ function parseArgs(argv) {
   if (args.repo) args.repo = path.resolve(args.repo);
   if (args.config) args.config = path.resolve(args.config);
   return args;
+}
+
+/**
+ * 追踪 Markdown 围栏代码块状态（``` 或 ~~~）
+ * @param {string} line 当前行
+ * @param {{ char: string, len: number } | null} fenceState 当前围栏状态
+ */
+function updateFenceState(line, fenceState) {
+  const m = /^\s*(`{3,}|~{3,})/.exec(line);
+  if (!m) return { insideFence: Boolean(fenceState), nextState: fenceState, isFenceLine: false };
+  const marker = m[1];
+  const ch = marker[0];
+  const len = marker.length;
+  if (!fenceState) {
+    return { insideFence: true, nextState: { char: ch, len }, isFenceLine: true };
+  }
+  if (fenceState.char === ch && len >= fenceState.len) {
+    return { insideFence: true, nextState: null, isFenceLine: true };
+  }
+  return { insideFence: true, nextState: fenceState, isFenceLine: false };
 }
 
 /**
@@ -103,14 +164,27 @@ function validateCatalogFile(catalogPath, repoRoot, strict, release) {
 
   let inCaseTable = false;
   let colIdx = {};
+  let fenceState = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const rawLine = lines[i];
+
+    const fence = updateFenceState(rawLine, fenceState);
+    fenceState = fence.nextState;
+    if (fence.insideFence || fence.isFenceLine) {
+      continue;
+    }
+
     const cells = splitTableRow(rawLine);
 
     if (!cells) {
       inCaseTable = false;
+      if (hasPlaceholder(rawLine)) {
+        const msg = `L${lineNo}: 目录非表格区存在未替换 {{TODO:...}} 占位符`;
+        if (strict || release) errors.push(msg);
+        else warnings.push(msg);
+      }
       continue;
     }
 
@@ -129,7 +203,17 @@ function validateCatalogFile(catalogPath, repoRoot, strict, release) {
       continue;
     }
 
-    if (!inCaseTable || isSeparatorRow(cells)) {
+    if (isSeparatorRow(cells)) {
+      continue;
+    }
+
+    if (!inCaseTable) {
+      // 其他配置表格行（如 §1.1 运行环境、§2 ACC 矩阵、§4 专项矩阵）在严格/发版下同样不得留 {{TODO:...}}
+      if (hasPlaceholder(rawLine)) {
+        const msg = `L${lineNo}: 目录配置表行存在未替换 {{TODO:...}} 占位符`;
+        if (strict || release) errors.push(msg);
+        else warnings.push(msg);
+      }
       continue;
     }
 
@@ -244,15 +328,23 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
   let inEvidenceTable = false;
   let evResultIdx = 2;
   let executedChecks = 0;
+  let hasFailedEvidence = false;
 
   let inSummaryTable = false;
   let sumColIdx = {};
+  let fenceState = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const line = lines[i];
 
-    // 1. 解析缺陷详情卡片：### `[P0-01]` 描述 `[证据标签]` 或 `[BUG-01]`
+    const fence = updateFenceState(line, fenceState);
+    fenceState = fence.nextState;
+    if (fence.insideFence || fence.isFenceLine) {
+      continue;
+    }
+
+    // 1. 解析缺陷详情卡片（不设 25 行截断，代码块状态机精准隔绝代码块内 --- / ###）
     const headingMatch = /^#{3,4}\s+`?\[(P[0-3]-\d+|BUG-\d+)\]`?\s+(.+)$/.exec(line.trim());
     if (headingMatch) {
       inEvidenceTable = false;
@@ -274,15 +366,30 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
         seenDefectIds.set(id, lineNo);
       }
 
-      // 向下收集到下一个标题或分隔线之前的正文，防止跨卡片借用标签
       const sliceLines = [titleAndTags];
-      for (let j = i + 1; j < Math.min(lines.length, i + 25); j += 1) {
-        if (/^\s*(?:#{2,4}\s+|---\s*$)/.test(lines[j])) break;
-        sliceLines.push(lines[j]);
+      let innerFence = null;
+      let cardEndIdx = i;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const subLine = lines[j];
+        const subFence = updateFenceState(subLine, innerFence);
+        innerFence = subFence.nextState;
+        if (!subFence.insideFence && !subFence.isFenceLine) {
+          if (/^\s*(?:#{1,4}\s+|---\s*$|\|)/.test(subLine)) break;
+          if (hasPlaceholder(subLine)) {
+            if (strict || release) {
+              errors.push(`L${j + 1} (${id}): 缺陷卡片正文存在未替换 {{TODO:...}} 占位符`);
+            } else {
+              warnings.push(`L${j + 1} (${id}): 缺陷卡片正文存在未替换 {{TODO:...}} 占位符`);
+            }
+          }
+        }
+        sliceLines.push(subLine);
+        cardEndIdx = j;
       }
       const bodySlice = sliceLines.join("\n");
+      // 跳过已扫描过的卡片正文行，避免重复扫描
+      i = cardEndIdx;
 
-      // 严重度优先从 ID 前缀获取；BUG-xx 需显式读取标题/正文级别，未注明则在严格模式报错
       let severity = /^P[0-3]/.exec(id)?.[0] || null;
       if (!severity) {
         const titleSev = /\[(P[0-3])\]/i.exec(titleAndTags)?.[1];
@@ -305,7 +412,6 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
         errors.push(`L${lineNo} (${id}): 缺少标准实证标签（需挂 ${EVIDENCE_TAGS.join(" / ")} 之一）`);
       }
 
-      // 状态只认显式状态标签或 "- **状态**：..." 字段，防止正文自由描述触发误关闭
       const hasClosedTag = /\[(?:已修复|已关闭|已豁免|FIXED|CLOSED|RESOLVED|WAIVED)\]/i.test(
         titleAndTags
       );
@@ -326,6 +432,11 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
     if (!cells) {
       inEvidenceTable = false;
       inSummaryTable = false;
+      if (hasPlaceholder(line)) {
+        const msg = `L${lineNo}: 台账正文存在未替换 {{TODO:...}} 占位符`;
+        if (strict || release) errors.push(msg);
+        else warnings.push(msg);
+      }
       continue;
     }
 
@@ -350,6 +461,14 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
         else if (lower.includes("级别") || lower.includes("severity")) sumColIdx.sev = idx;
         else if (lower.includes("状态") || lower.includes("status")) sumColIdx.status = idx;
         else if (lower.includes("证据") || lower.includes("evidence")) sumColIdx.evidence = idx;
+        else if (
+          lower.includes("描述") ||
+          lower.includes("问题") ||
+          lower.includes("description") ||
+          lower.includes("summary")
+        ) {
+          sumColIdx.desc = idx;
+        }
       });
       continue;
     }
@@ -358,9 +477,23 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
 
     if (inEvidenceTable) {
       const resultCell = stripBackticks(cells[evResultIdx] ?? "");
-      if (resultCell && !/^[-—]+$/.test(resultCell) && !hasPlaceholder(resultCell)) {
+      if (resultCell && !hasPlaceholder(resultCell) && !NOT_EXECUTED_RESULT_RE.test(resultCell)) {
         executedChecks += 1;
+        if (isFailedEvidenceResult(resultCell)) {
+          hasFailedEvidence = true;
+        }
+      } else if (hasPlaceholder(line)) {
+        const msg = `L${lineNo}: 台账证据盘点表存在未替换 {{TODO:...}} 占位符`;
+        if (strict || release) errors.push(msg);
+        else warnings.push(msg);
       }
+      continue;
+    }
+
+    if (!inSummaryTable && !isSeparatorRow(cells) && hasPlaceholder(line)) {
+      const msg = `L${lineNo}: 台账表格行（如健康分/疑点区）存在未替换 {{TODO:...}} 占位符`;
+      if (strict || release) errors.push(msg);
+      else warnings.push(msg);
       continue;
     }
 
@@ -368,11 +501,24 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
       const cellId = stripBackticks(cells[sumColIdx.id ?? 0]);
       if (!/^(P[0-3]-\d+|BUG-\d+)$/.test(cellId)) continue;
 
-      if (hasPlaceholder(line)) {
+      const descCell = stripBackticks(cells[sumColIdx.desc ?? 4] || "");
+      const hasRowPlaceholder = hasPlaceholder(line);
+      const isTemplatePlaceholderRow = hasPlaceholder(cellId) || !descCell || hasPlaceholder(descCell);
+
+      if (isTemplatePlaceholderRow) {
         if (strict || release) {
-          warnings.push(`L${lineNo} (${cellId}): 汇总表行包含 {{TODO:...}} 占位符，已跳过统计`);
+          errors.push(`L${lineNo} (${cellId}): 汇总表行包含未替换 {{TODO:...}} 占位符`);
         }
         continue;
+      }
+
+      // 关键防吞缺陷逻辑：ID 与描述已是真实缺陷，哪怕回归用例等次要列带 {{TODO}}，照常登记计分，严格模式下同时报错
+      if (hasRowPlaceholder) {
+        if (strict || release) {
+          errors.push(`L${lineNo} (${cellId}): 汇总表行次要列存在未替换 {{TODO:...}} 占位符（已计入缺陷统计）`);
+        } else {
+          warnings.push(`L${lineNo} (${cellId}): 汇总表行存在 {{TODO:...}} 占位符`);
+        }
       }
 
       if (seenDefectIds.has(cellId)) {
@@ -411,8 +557,8 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
     }
   }
 
-  // 若既无执行盘点也无任何有效缺陷记录，判定证据链不完整，严禁假绿 100 分 SHIP
-  const auditComplete = executedChecks > 0 || items.length > 0;
+  const missingDefectsOnFailure = hasFailedEvidence && items.length === 0;
+  const auditComplete = (executedChecks > 0 || items.length > 0) && !missingDefectsOnFailure;
   const scoreRes = computeHealthScore(
     activeCounts,
     scoringConfig,
@@ -420,9 +566,17 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
     strict || release
   );
 
-  if (scoreRes.gateDecision === "INCOMPLETE") {
+  if (missingDefectsOnFailure && (strict || release)) {
+    errors.push("§1.1 证据链盘点存在明确 Fail 记录，但缺陷台账未登记任何对应缺陷条目，判定为不完整审计。");
+  } else if (scoreRes.gateDecision === "INCOMPLETE") {
     errors.push(
-      "台账未填写任何已执行的证据盘点（§1.1）或实证缺陷条目，严格/发版模式下拒绝以空账返回 100 分 SHIP。"
+      "台账未填写任何有效的已执行证据盘点（§1.1，排除 N/A）或实证缺陷条目，严格/发版模式下拒绝以空账返回 SHIP。"
+    );
+  }
+
+  if (release && scoreRes.gateDecision === "BLOCK") {
+    errors.push(
+      `发版模式下（--release）缺陷台账触发阻断（healthScore=${scoreRes.computedHealthScore}, P0=${activeCounts.P0}）。`
     );
   }
 
@@ -444,6 +598,7 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
 
 /**
  * 校验人工手操验收签核单 MANUAL-QA-SIGNOFF.md
+ * 严格限定在表格结果/状态单元格内解析勾选状态，防止备注栏伪造与结论行混入计数
  */
 function validateSignoffFile(signoffPath, release) {
   const errors = [];
@@ -459,20 +614,78 @@ function validateSignoffFile(signoffPath, release) {
   const content = fs.readFileSync(signoffPath, "utf8");
   const lines = content.split(/\r?\n/);
 
-  const passed = (content.match(/\[x\]\s*(?:通过|Pass|准予放行)/gi) || []).length;
-  const failed = (content.match(/\[x\]\s*(?:失败|Fail|打回阻塞)/gi) || []).length;
-  const naCount = (content.match(/\[x\]\s*N\/A/gi) || []).length;
-  const uncheckedRows = lines.filter((l) => {
-    const trimmed = l.trim();
-    if (!trimmed.startsWith("|")) return false;
-    return /\[\s\]\s*(?:通过|Pass)/i.test(trimmed) && !/\[x\]/i.test(trimmed);
-  }).length;
-  const todoCount = lines.filter((l) => hasPlaceholder(l)).length;
+  let passed = 0;
+  let failed = 0;
+  let naCount = 0;
+  let uncheckedRows = 0;
+  let todoCount = 0;
+  let statusColIdx = -1;
+  let fenceState = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const rawLine = lines[i];
+
+    const fence = updateFenceState(rawLine, fenceState);
+    fenceState = fence.nextState;
+    if (fence.insideFence || fence.isFenceLine) continue;
+
+    if (hasPlaceholder(rawLine)) {
+      todoCount += 1;
+    }
+
+    const cells = splitTableRow(rawLine);
+    if (!cells) {
+      statusColIdx = -1;
+      continue;
+    }
+
+    if (cells.some((c) => /^(?:结果|状态|Status|Result)$/i.test(c))) {
+      statusColIdx = cells.findIndex((c) => /^(?:结果|状态|Status|Result)$/i.test(c));
+      continue;
+    }
+    if (isSeparatorRow(cells)) continue;
+
+    const targetCell =
+      statusColIdx >= 0 && cells[statusColIdx] !== undefined
+        ? stripBackticks(cells[statusColIdx])
+        : stripBackticks(
+            cells.find((c) => /\[[ xX]\]\s*(?:通过|Pass|失败|Fail|N\/A)/i.test(c)) || ""
+          );
+
+    if (!targetCell || !/\[[ xX]\]/.test(targetCell)) continue;
+
+    const hasPass = /\[x\]\s*(?:通过|Pass\b)/i.test(targetCell);
+    const hasFail = /\[x\]\s*(?:失败|Fail\b)/i.test(targetCell);
+    const hasNa = /\[x\]\s*N\/A(?![A-Za-z0-9])/i.test(targetCell);
+
+    if ((hasPass && hasFail) || (hasPass && hasNa) || (hasFail && hasNa)) {
+      errors.push(`L${lineNo}: 人工签核行状态单元格互斥选项被同时勾选（"${targetCell}"）`);
+    }
+
+    if (hasPass) passed += 1;
+    if (hasFail) failed += 1;
+    if (hasNa) naCount += 1;
+    if (!hasPass && !hasFail && !hasNa) {
+      uncheckedRows += 1;
+    }
+  }
+
+  // 最终结论仅匹配总结区 "- **最终结论**：" 行，绝不混入表格统计
+  const conclusionLine =
+    lines.find((l) => /最终结论/.test(l)) || content;
+  const hitBlock = /\[x\]\s*打回阻塞/i.test(conclusionLine);
+  const hitShip = /\[x\]\s*准予放行/i.test(conclusionLine);
+  const hitCond = /\[x\]\s*带条件放行/i.test(conclusionLine);
+
+  if ([hitBlock, hitShip, hitCond].filter(Boolean).length > 1) {
+    errors.push("人工签核单最终结论同时勾选了多个互斥结论选项。");
+  }
 
   let releaseStatus = "PENDING";
-  if (/\[x\]\s*打回阻塞/i.test(content) || failed > 0) releaseStatus = "BLOCK";
-  else if (/\[x\]\s*准予放行/i.test(content)) releaseStatus = "SHIP";
-  else if (/\[x\]\s*带条件放行/i.test(content)) releaseStatus = "CONDITIONAL_SHIP";
+  if (hitBlock || failed > 0) releaseStatus = "BLOCK";
+  else if (hitShip) releaseStatus = "SHIP";
+  else if (hitCond) releaseStatus = "CONDITIONAL_SHIP";
 
   if (failed > 0) {
     warnings.push(`人工手操验收单存在 ${failed} 项失败记录`);
@@ -482,11 +695,17 @@ function validateSignoffFile(signoffPath, release) {
     if (releaseStatus === "PENDING") {
       errors.push("发版模式下（--release）人工签核单最终结论仍为 PENDING，禁止放行。");
     }
+    if (releaseStatus === "BLOCK") {
+      errors.push("发版模式下（--release）人工签核单处于 BLOCK 阻塞状态，禁止放行。");
+    }
     if (uncheckedRows > 0) {
       errors.push(`发版模式下（--release）人工签核单仍有 ${uncheckedRows} 项未勾选检查行。`);
     }
     if (todoCount > 0) {
       errors.push(`发版模式下（--release）人工签核单仍有 ${todoCount} 处未替换 {{TODO:...}} 占位符。`);
+    }
+    if (releaseStatus === "SHIP" && passed === 0) {
+      errors.push("发版模式下（--release）不能在全勾 N/A（0 项真实通过）的情况下直接准予放行。");
     }
   }
 
@@ -564,7 +783,8 @@ function main() {
     );
   }
 
-  if (result.errors.length > 0 || (args.failOnBlock && result.blocked)) {
+  // 在 --release 模式下，任何阻断状态即使未传 --fail-on-block 也必然失败退出
+  if (result.errors.length > 0 || ((args.failOnBlock || args.release) && result.blocked)) {
     process.exit(1);
   }
 }

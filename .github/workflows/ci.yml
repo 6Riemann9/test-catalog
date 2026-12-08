@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node-version: ["22", "24"]
+        node-version: ["20", "22", "24"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -19,13 +19,65 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Run CLI script test suite
-        run: npm run test:scripts
-
-      - name: Run TypeScript resources test suite (Node 24+)
-        if: matrix.node-version == '24'
-        run: npm run test:resources
+      - name: Run test suite (cross-version runner)
+        run: npm test
 
       - name: Typecheck resources with TypeScript
         if: matrix.node-version == '24' && matrix.os == 'ubuntu-latest'
-        run: npx -y --package=typescript@5 tsc --noEmit
+        run: npm run typecheck
+
+      - name: Verify real @playwright/test strict compatibility
+        if: matrix.node-version == '24' && matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          TMP_PW=$(mktemp -d)
+          trap 'rm -rf "$TMP_PW"' EXIT
+          mkdir -p "$TMP_PW/resources"
+          cp resources/*.ts "$TMP_PW/resources/"
+          cat > "$TMP_PW/smoke.ts" << 'EOF'
+          import type { Page, Locator } from "@playwright/test";
+          import * as fx from "./resources/worst-case-fixtures";
+          import {
+            assertNotObscured,
+            assertNotClippedByOverflowAncestor,
+            measureElementContrast,
+            assertElementContrastAA,
+            assertWithinViewport,
+            assertNoHorizontalOverflow,
+            assertSiblingsNoOverlap,
+            assertNoHorizontalClipOrZeroWidth,
+            assertNoRawI18nKeys,
+            attachErrorCollectors,
+            auditPageUI,
+            captureAuditScreenshot
+          } from "./resources/ui-invariants";
+          export async function verify(page: Page, loc: Locator) {
+            const c = attachErrorCollectors(page);
+            await assertNotObscured(page, loc, "btn");
+            await assertNotClippedByOverflowAncestor(page, loc, "btn", { checkViewport: false });
+            await measureElementContrast(page, loc);
+            await assertElementContrastAA(page, loc, "btn");
+            await assertWithinViewport(page, loc, "btn");
+            await assertNoHorizontalOverflow(page, "page", 2, loc);
+            await assertSiblingsNoOverlap(loc, "sibs");
+            await assertNoHorizontalClipOrZeroWidth(page, loc, "btns");
+            await assertNoRawI18nKeys(page, "page");
+            await captureAuditScreenshot(page, "shot");
+            await auditPageUI(page, {
+              overflowContainers: [{ locator: loc, label: "box" }],
+              siblingGroups: [{ locator: loc, label: "sibs" }],
+              targets: [{ locator: loc, label: "t", checkClip: true, checkContrast: true, checkViewport: true, checkOcclusion: true }],
+              errorCollector: c
+            });
+            c.dispose();
+            fx.generateLargeTextPayload(32, "中文");
+          }
+          EOF
+          (cd "$TMP_PW" && npm init -y >/dev/null && npm install --no-audit --no-fund --save-dev @playwright/test @types/node typescript@5 >/dev/null && npx tsc --strict --noEmit --skipLibCheck --target ES2022 --module ESNext --moduleResolution Bundler --lib es2022,dom,dom.iterable smoke.ts)
+
+      - name: Dogfood self checks (select-tests & sync-catalog)
+        if: matrix.node-version == '24' && matrix.os == 'ubuntu-latest'
+        run: |
+          node scripts/scaffold-catalog.mjs --repo . --json >/dev/null
+          node scripts/select-tests.mjs --repo . --changed "scripts/lib/scoring.mjs" --json >/dev/null
+          node scripts/sync-catalog.mjs --repo . --dry-run --json >/dev/null

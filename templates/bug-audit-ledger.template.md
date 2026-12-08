@@ -15,7 +15,8 @@
 | `L1–L2` 单元与集成契约 | `{{TODO:test command}}` | `{{TODO:X passed / Y failed}}` | `{{TODO:日志或无}}` |
 | `L3` 确定性隔离 E2E | `{{TODO:playwright command}}` | `{{TODO:X passed / Y failed}}` | `{{TODO:screenshots / trace}}` |
 | `L4` Live 真实依赖 E2E | `{{TODO:live command 或 N/A}}` | `{{TODO:X passed / Y failed / N/A}}` | `{{TODO:logs}}` |
-| `M9` 白盒源码深度审阅 | `{{TODO:人工/子代理审计}}` | `{{TODO:审阅模块与确认项}}` | `{{TODO:说明}}` |
+| `L5` 非功能与压测安全 | `{{TODO:bench / audit command 或 N/A}}` | `{{TODO:p95 基线 / 压测结果 / N/A}}` | `{{TODO:metrics}}` |
+| `M9` 白盒源码深度审阅 | `{{TODO:人工/子代理白盒审计}}` | `{{TODO:审阅模块与确认项}}` | `{{TODO:说明}}` |
 | `L6` 人工目视审图 & 手操 | `{{TODO:人工核验}}` | `{{TODO:审查截图与手操结果}}` | `{{TODO:MANUAL-QA-SIGNOFF.md}}` |
 
 ### 1.2 应用健康度评分（Health Score · 统一公式）

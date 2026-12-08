@@ -12,6 +12,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { analyzeSourceLexemes, detectLanguageFamily, LEX_KIND } from "./lib/code-lexer.mjs";
+import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { detectRepoAssets } from "./lib/repo-detect.mjs";
 import { splitTableRow, stripBackticks } from "./lib/markdown-table.mjs";
 
@@ -21,23 +24,14 @@ const skillRoot = path.resolve(__dirname, "..");
 const START_MARKER = "<!-- AUTO-CATALOG:START -->";
 const END_MARKER = "<!-- AUTO-CATALOG:END -->";
 
-const COMMENT_LINE_RE = /^\s*(?:\/\/|#|\/\*|\*)/;
 const TEST_DECL_RE =
-  /^\s*(?:export\s+)?(?:async\s+)?(?:(?:test|it|describe)\s*(?:\.\w+)?\s*\(|def\s+(test_[A-Za-z0-9_]+)|func\s+(Test[A-Za-z0-9_]+)|fn\s+([A-Za-z0-9_]+)\s*\()/;
-
-function readFlagValue(argv, index, flagName) {
-  const next = argv[index + 1];
-  if (!next || next.startsWith("-")) {
-    console.error(`Missing or invalid value for ${flagName} (got "${next || ""}")`);
-    process.exit(1);
-  }
-  return next;
-}
+  /^\s*(?:export\s+)?(?:async\s+)?(?:(?:test|it|describe|testWidgets)\s*(?:\.\w+)?\s*\(|(?:it|specify|describe|context)\s+["'`]|(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)|func\s+(Test[A-Za-z0-9_]+|test[A-Za-z0-9_]+|[A-Za-z0-9_]+)\s*\(|(?:(?:public|private|internal|protected|override|open)\s+)*(?:suspend\s+)?fun\s+(?:`[^`\r\n]+`|[A-Za-z0-9_]+)\s*\(|fn\s+([A-Za-z0-9_]+)\s*\(|(?:public|private|protected)?\s*(?:static\s+)?(?:async\s+)?(?:void|Task(?:<[^>]+>)?|function)\s+([A-Za-z0-9_]+)\s*\(|TEST(?:_F|_P|_CASE)?\s*\(|test\s+["'`][^"'`\r\n]+["'`]\s*\{)/;
 
 function parseArgs(argv) {
   const args = {
     repo: process.cwd(),
     catalog: null,
+    config: null,
     dryRun: false,
     json: false
   };
@@ -48,14 +42,18 @@ function parseArgs(argv) {
     else if (token === "--repo") {
       args.repo = readFlagValue(argv, i, "--repo");
       i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = token.slice("--repo=".length);
+    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
     else if (token === "--catalog") {
       args.catalog = readFlagValue(argv, i, "--catalog");
       i += 1;
-    } else if (token.startsWith("--catalog=")) args.catalog = token.slice("--catalog=".length);
+    } else if (token.startsWith("--catalog=")) args.catalog = readInlineFlagValue(token, "--catalog=");
+    else if (token === "--config") {
+      args.config = readFlagValue(argv, i, "--config");
+      i += 1;
+    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
     else if (token === "-h" || token === "--help") {
       console.log(
-        "Usage: node sync-catalog.mjs --repo <dir> [--catalog <path>] [--dry-run] [--json]"
+        "Usage: node sync-catalog.mjs --repo <dir> [--catalog <path>] [--config <json>] [--dry-run] [--json]"
       );
       process.exit(0);
     } else {
@@ -80,15 +78,21 @@ function stableAutoId(relFile, kind) {
 }
 
 /**
- * 从测试函数声明中提取可读标题（支持 JS/TS、Python、Go、Rust）
+ * 从测试函数声明中提取可读标题（支持 JS/TS/Dart/Ruby/Zig、Python、Go/Swift、Kotlin、Java/C#/PHP、Rust、C++）
  */
 function extractDeclTitle(line) {
-  const jsTitle = /(?:test|it|describe)\s*(?:\.\w+)?\s*\(\s*["'`]([^"'`\r\n]+)["'`]/.exec(line);
-  if (jsTitle) return jsTitle[1];
-  const pyFn = /\bdef\s+(test_[A-Za-z0-9_]+)/.exec(line);
-  if (pyFn) return pyFn[1];
-  const goFn = /\bfunc\s+(Test[A-Za-z0-9_]+)/.exec(line);
-  if (goFn) return goFn[1];
+  const jsOrItTitle = /(?:testWidgets|test|it|specify|describe|context)\s*(?:\.\w+)?\s*(?:\(\s*)?["'`]([^"'`\r\n]+)["'`]/.exec(line);
+  if (jsOrItTitle) return jsOrItTitle[1];
+  const cppTest = /\bTEST(?:_F|_P|_CASE)?\s*\(\s*([^)]+)\)/.exec(line);
+  if (cppTest) return cppTest[1].replace(/\s+/g, " ").trim();
+  const pyFn = /\b(?:def|it)\s+(test_[A-Za-z0-9_]+|"[^"]+")/.exec(line);
+  if (pyFn) return pyFn[1].replace(/^"|"$/g, "");
+  const goOrSwiftFn = /\bfunc\s+(Test[A-Za-z0-9_]+|test[A-Za-z0-9_]+|[A-Za-z0-9_]+)\s*\(/.exec(line);
+  if (goOrSwiftFn) return goOrSwiftFn[1];
+  const ktFn = /\bfun\s+(?:`([^`\r\n]+)`|([A-Za-z0-9_]+))\s*\(/.exec(line);
+  if (ktFn) return (ktFn[1] || ktFn[2] || "").trim();
+  const csharpOrPhpOrJavaFn = /\b(?:void|Task(?:<[^>]+>)?|function)\s+([A-Za-z0-9_]+)\s*\(/.exec(line);
+  if (csharpOrPhpOrJavaFn) return csharpOrPhpOrJavaFn[1];
   const rsFn = /\bfn\s+([A-Za-z0-9_]+)\s*\(/.exec(line);
   if (rsFn) return rsFn[1];
   return "";
@@ -110,15 +114,24 @@ function cleanDescription(raw) {
 }
 
 /**
- * 从单份测试文件解析用例条目（跳过字符串夹具，支持多行 JSDoc 注释与多语言测试函数）
+ * 从单份测试文件解析用例条目（基于词法掩码隔绝多行模板与三引号伪标签，支持多行 JSDoc 与全栈测试函数）
  */
 function extractCasesFromTestFile(repoDir, relFile, kind) {
   const absPath = path.join(repoDir, relFile);
-  let lines;
+  let rawSource;
   try {
-    lines = fs.readFileSync(absPath, "utf8").split(/\r?\n/);
+    rawSource = fs.readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
   } catch {
     return [];
+  }
+
+  const { language } = detectLanguageFamily(relFile);
+  const { masked, kinds } = analyzeSourceLexemes(rawSource, language, { filePath: relFile });
+  const lines = rawSource.split(/\r?\n/);
+  const maskedLines = masked.split(/\r?\n/);
+  const lineStarts = [0];
+  for (let i = 0; i < rawSource.length; i += 1) {
+    if (rawSource[i] === "\n") lineStarts.push(i + 1);
   }
 
   const defaultLayer = kind === "e2e" ? "L3" : "L1";
@@ -128,13 +141,17 @@ function extractCasesFromTestFile(repoDir, relFile, kind) {
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const rawLine = lines[i];
-
-    const isComment = COMMENT_LINE_RE.test(rawLine);
-    const isTestDecl = TEST_DECL_RE.test(rawLine);
-    if (!isComment && !isTestDecl) continue;
+    const maskedLine = maskedLines[i] ?? "";
+    const lineOff = lineStarts[i] ?? 0;
 
     const idMatch = /@((?:TC|LIVE|MAN)-[A-Za-z0-9_-]+)/.exec(rawLine);
     if (!idMatch) continue;
+
+    const absStart = lineOff + idMatch.index;
+    const absEnd = absStart + idMatch[0].length - 1;
+    const isInComment = kinds[absStart] === LEX_KIND.COMMENT && kinds[absEnd] === LEX_KIND.COMMENT;
+    const isTestDecl = TEST_DECL_RE.test(maskedLine);
+    if (!isInComment && !isTestDecl) continue;
 
     const id = idMatch[1];
     if (seenLocalIds.has(id)) continue;
@@ -144,12 +161,12 @@ function extractCasesFromTestFile(repoDir, relFile, kind) {
     const windowLines = [rawLine];
     let declTitle = isTestDecl ? extractDeclTitle(rawLine) : "";
 
-    if (isComment) {
+    if (isInComment) {
       for (let j = i + 1; j < Math.min(lines.length, i + 6); j += 1) {
         const nextLine = lines[j];
         if (/@((?:TC|LIVE|MAN)-[A-Za-z0-9_-]+)/.test(nextLine)) break;
         windowLines.push(nextLine);
-        if (!declTitle && TEST_DECL_RE.test(nextLine)) {
+        if (!declTitle && TEST_DECL_RE.test(maskedLines[j] ?? "")) {
           declTitle = extractDeclTitle(nextLine);
           break;
         }
@@ -306,7 +323,8 @@ function writeUpdatedCatalog(catalogPath, content, autoBlock, dryRun) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const recon = detectRepoAssets(args.repo);
+  const projectCfg = loadProjectConfig(args.config, args.repo);
+  const recon = detectRepoAssets(args.repo, { adapters: projectCfg.adapters });
   const baseContent = loadOrCreateCatalogBase(args.catalog, recon);
   const manualIds = collectManualIdsOutsideAutoBlock(baseContent);
 
@@ -354,4 +372,9 @@ function main() {
   }
 }
 
-main();
+try {
+  main();
+} catch (err) {
+  console.error(`[sync-catalog] 错误: ${err?.message || err}`);
+  process.exit(1);
+}

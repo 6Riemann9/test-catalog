@@ -1,62 +1,67 @@
 ---
 name: test-catalog
 description: >-
-  工程与 AI Agent 项目的代码即目录、4 模态测试治理、反假绿 UI 量化探针、变更半径定向选测与实证门禁套件。
-  当需要为局部 PR 补定向测试、开展发版前深度找 Bug 审计、建设零污染测试基座或执行发版签核门禁时使用（test catalog / T0-T3 / E2E audit）。
+  跨语言、多粒度（单功能点、PR 增量、专项逻辑、整仓发版）抗假绿测试验证与零记忆独立盲审生态套件。
+  提供定向选测、假绿静态审计（FG01-FG07）、增量微变异探针、盲审数据包/门禁与 4 模态发版签核（test catalog / T0-T3 / mutation / blind audit）。
 ---
 
-# test-catalog（v2.1 · 代码即目录与零污染 QA 治理）
+# test-catalog（v3.0 · 跨语言多粒度测试治理与反假绿生态工具）
 
-以**测试源码标签为单一真相源**，通过 4 模态路由精准匹配开发与发版诉求：补小改动不强制先写大文档，用 `T0–T3` 按改动半径精确跑测，用量化探针和实证台账彻底消除假绿。
+一套**零第三方运行依赖**的跨语言测试质量基础设施：既能 1 分钟打穿**单一功能点/纯函数/Bug 修复**的验证闭环，也能撑起**PR 门禁、UI 反假绿、零记忆独立盲审与发版签核**。采用 **Tier 1 深度支持（JS/TS、Python、Go、Rust 强门禁阻断）+ Tier 2 轻量启发式（Java/Kotlin、C#、PHP、Ruby、Swift、Dart、C++ 与 `test-catalog.config.json` 自定义适配器，默认提示级告警 + 原生工具引导）** 分层策略。
 
 ---
 
-## 第一步：识别意图并路由到对应轨道（禁止默认强跑全量文档）
+## 第一步：按“粒度与意图”选择轨道（拒绝一刀切强跑全仓文档）
 
-| 用户诉求 | 选择轨道 | 最小必做闭环（直接开干） |
+| 任务粒度 / 诉求 | 推荐轨道 | 最短执行闭环 |
 |---|---|---|
-| **局部改动 / 修 Bug / PR 补测** | **Track A · 定向补测** | 1. 读涉改模块边界（Seam）<br>2. 在合适层级（`L1/L2` 优先，`L3` 兜底）直接落盘测试，并标注 `@TC-xxx @R0/R1 @T0 @covers ...`<br>3. 跑 `select-tests.mjs --tier T0 --run` 实际执行定向测试过绿；若有目录再跑 `sync-catalog.mjs` 自动同步 |
-| **深度找 Bug / 版本体检审计** | **Track B · 实证审计** | 1. 跑 `L0–L3` + 白盒竞态/安全扫查（UI 项目挂 `ui-invariants.ts` `auditPageUI` 与 `requestfailed` 监听，并人眼审图）<br>2. 仅基于 7 类实证标签输出 `BUG-AUDIT-LEDGER.md`<br>3. 跑 `validate-catalog.mjs --ledger ... --strict --fail-on-block` |
-| **首次建立测试体系与隔离基座** | **Track C · 体系建基** | 1. 跑 `scaffold-catalog.mjs --json` 盘点技术栈与存量资产<br>2. 落盘零污染测试环境、拷入 `worst-case-fixtures.ts` / `ui-invariants.ts`<br>3. 跑 `scaffold-catalog.mjs --mode minimal` + `sync-catalog.mjs` 从代码生成目录 |
-| **发版前全套签核与门禁放行** | **Track D · 发版签核** | 1. 跑 `T2` 全套自动套件 + 填完 `BUG-AUDIT-LEDGER.md`（若尚无则 `scaffold --mode full` 补齐）与 `MANUAL-QA-SIGNOFF.md`<br>2. 跑 `validate-catalog.mjs --catalog ... --ledger ... --signoff ... --strict --release --fail-on-block` 验证零 `PENDING`、零未关闭 `P0` 且健康分 `>= 80` |
+| **单功能点 / 纯算法 / 新模块闭环** | **Track 0 · 单点打穿** | 1. 按需读领域 Overlay 与 `worst-case-payloads.json` 补边界与性质断言<br>2. 跑 `select --target <file> --run` 执行局部单测<br>3. 跑 `audit-tests --target <file> --strict` 扫假绿，再跑 `mutate --target <file> --cmd "<单测>" --run`（默认 `minScore=60` 门禁）自证断言真能拦截改坏逻辑 |
+| **局部 PR / 修 Bug 定向补测** | **Track A · 增量定向** | 1. 读涉改模块边界并在 `L1/L2`（或 `L3`）补回归（标注 `@TC-xxx @R0 @T0 @covers <path>`）<br>2. 跑 `select --tier T0 --run` 与 `mutate --target <src> --git-diff --cmd "<单测>" --run`<br>3. 如涉及多文件重构，跑 `blind-audit --out .tmp-packet.md` 交零记忆子代理独立审校 |
+| **深度找 Bug / 版本体检与盲审** | **Track B · 实证盲审** | 1. 跑 `L0–L3` + 白盒竞态/安全扫查（UI 挂 `ui-invariants.ts` `auditPageUI` 并人眼审图）<br>2. 零记忆盲审后跑 `blind-audit --verify <report.md> --min-score 80 --fail-on-p0`<br>3. 基于 7 类实证输出 `BUG-AUDIT-LEDGER.md`，跑 `validate --ledger ... --strict --fail-on-block` |
+| **首次建基 / 发版全套签核** | **Track C/D · 体系与发版** | 1. 跑 `doctor` 诊断生态工具并 `scaffold --mode minimal|full` + `sync`<br>2. 发版跑 `select --tier T1/T2`、`audit-tests --strict`、填完台账与 `MANUAL-QA-SIGNOFF.md`<br>3. 跑 `validate --catalog ... --ledger ... --signoff ... --strict --release --fail-on-block` |
 
-> **脚本路径约定**：以当前被加载 `SKILL.md` 的所在目录为 `<skill-dir>`，优先在已安装路径查找 `scripts/*.mjs`；禁止在目标业务仓目录下猜想调用技能脚本。
-
----
-
-## 第二步：四大零依赖 CLI 速查（`scripts/`）
-
-1. **仓库盘点与骨架初始化**：
-   `node "<skill-dir>/scripts/scaffold-catalog.mjs" --repo "<目标仓>" [--mode minimal|full] [--out "<dir>"] [--json]`
-2. **变更半径定向选测与执行（`T0 / T1 / T2`）**：
-   `node "<skill-dir>/scripts/select-tests.mjs" --repo "<目标仓>" --tier T0 [--base HEAD] [--run]`
-3. **代码即目录反向同步（只更新 `AUTO-CATALOG` 区块，不伤手写区）**：
-   `node "<skill-dir>/scripts/sync-catalog.mjs" --repo "<目标仓>" --catalog "<dir>/TEST-CATALOG.md"`
-4. **门禁校验与健康分裁决**：
-   `node "<skill-dir>/scripts/validate-catalog.mjs" --repo "<目标仓>" --catalog "<dir>/TEST-CATALOG.md" [--ledger ...] [--signoff ...] --strict [--release] --fail-on-block`
+> **CLI 入口约定**：以当前加载的 `SKILL.md` 所在目录为 `<skill-dir>`，优先执行 `node "<skill-dir>/bin/test-catalog.mjs" <子命令>`（若已全局 `npm link` 可直接运行 `test-catalog <子命令>`）。
 
 ---
 
-## 第三步：按技术栈按需加载深入指南与资源（Progressive Disclosure）
+## 第二步：统一生态 CLI 速查（`bin/test-catalog.mjs`）
 
-仅当当前任务涉及对应领域时再读取对应文件，避免无效占用上下文：
+1. **环境诊断与工具探测**（探测 Stryker/mutmut/fast-check/Hypothesis/Ruff/本地运行时）：
+   `node "<skill-dir>/bin/test-catalog.mjs" doctor --repo "<目标仓>" [--json]`
+2. **多语言变更半径与单点选测（`--target` 无需 Git 历史）**：
+   `node "<skill-dir>/bin/test-catalog.mjs" select --repo "<目标仓>" [--target <csv> | --tier T0|T1|T2] [--run]`
+3. **跨语言反假绿静态审计（`FG01–FG07`，Tier 1 强阻断 / Tier 2 默认 `warn` 可加 `--tier2-strict`）**：
+   `node "<skill-dir>/bin/test-catalog.mjs" audit-tests --repo "<目标仓>" [--target <csv>] [--strict] [--tier2-strict] [--json]`
+4. **跨语言零依赖增量微变异探针（先干跑，`--run` 默认 `minScore=60` 原子改写并字节还原）**：
+   `node "<skill-dir>/bin/test-catalog.mjs" mutate --target "<源码文件>" --cmd "<单测命令>" [--git-diff | --lines 10-50] [--min-score 60] [--run]`
+5. **零记忆独立盲审（隔离打包 / 证据门禁校验）**：
+   `node "<skill-dir>/bin/test-catalog.mjs" blind-audit --repo "<目标仓>" [--target <csv>] [--out .tmp-blind-packet.md]`
+   `node "<skill-dir>/bin/test-catalog.mjs" blind-audit --verify "<report.md>" --min-score 80 --fail-on-p0 [--fail-on-p1]`
+6. **目录初始化 / 反向同步 / 发版门禁**（兼容 v2.1 全命令）：
+   `scaffold [--mode minimal|full]` · `sync --catalog <path>` · `validate --catalog ... --strict [--release] --fail-on-block` · `recon`
 
-| 领域 / 场景 | 按需加载组件 |
+---
+
+## 第三步：按需加载专项指引与跨语言夹具（Progressive Disclosure）
+
+| 领域 / 场景 | 按需加载文件 |
 |---|---|
-| 风险建模（ACC × SFDIPOT）与 `L0–L6` 分层分工 | [references/methodology-and-coverage-matrix.md](./references/methodology-and-coverage-matrix.md) |
-| 宿主机零污染隔离与 UI 量化探针（`ui-invariants.ts`） | [references/harness-and-ui-invariants.md](./references/harness-and-ui-invariants.md) · [ui-invariants.ts](./resources/ui-invariants.ts) |
-| 极端字符串、伪密钥、XSS、损坏 JSONL 与并发竞态夹具 | [worst-case-fixtures.ts](./resources/worst-case-fixtures.ts) |
-| 人工手操盲区、目视审图防假绿与 SBTM 探索漫游 | [references/manual-and-exploratory-playbook.md](./references/manual-and-exploratory-playbook.md) |
-| 7 类证据标签、统一健康分公式与棘轮治理 | [references/bug-evidence-and-ci-governance.md](./references/bug-evidence-and-ci-governance.md) |
-| **Overlay · AI Agent / LLM 与桌面端专项**（流式/沙箱/DPI/Electron） | [references/overlays/ai-agent-desktop.md](./references/overlays/ai-agent-desktop.md) |
-| **Overlay · 后端 API / 微服务 / CLI 专项**（幂等/并发/退出码/信号） | [references/overlays/backend-api-cli.md](./references/overlays/backend-api-cli.md) |
+| 跨语言极端边界、XSS/SQLi/Unicode/损坏 JSONL 载荷（JSON 直读） | [resources/worst-case-payloads.json](./resources/worst-case-payloads.json) · [worst-case-fixtures.ts](./resources/worst-case-fixtures.ts) |
+| 反假绿 `FG01–FG07`、微变异/Stryker 升级、PBT 与零记忆盲审 | [references/overlays/anti-false-green-and-blind-audit.md](./references/overlays/anti-false-green-and-blind-audit.md) |
+| 纯算法、词法/正则解析器、状态机与数据持久化对抗清单 | [references/overlays/data-parser-and-state.md](./references/overlays/data-parser-and-state.md) |
+| 风险建模（ACC × SFDIPOT）与 `L0–L6` 测试金字塔分工 | [references/methodology-and-coverage-matrix.md](./references/methodology-and-coverage-matrix.md) |
+| 宿主机零污染隔离与 UI 量化探针（Playwright `ui-invariants.ts`） | [references/harness-and-ui-invariants.md](./references/harness-and-ui-invariants.md) · [ui-invariants.ts](./resources/ui-invariants.ts) |
+| 人工手操盲区、目视审图防假绿与 SBTM 漫游剧本 | [references/manual-and-exploratory-playbook.md](./references/manual-and-exploratory-playbook.md) |
+| 7 类实证标签、统一健康分公式与棘轮治理 | [references/bug-evidence-and-ci-governance.md](./references/bug-evidence-and-ci-governance.md) |
+| **Overlay · AI Agent / LLM 与桌面端** / **后端 API / CLI** | [ai-agent-desktop.md](./references/overlays/ai-agent-desktop.md) · [backend-api-cli.md](./references/overlays/backend-api-cli.md) |
 
 ---
 
-## 第四步：五条工程铁律
+## 第四步：六条工程铁律
 
-1. **宿主机零污染**：强制独立临时目录、`PORT=0`、禁用自动更新与全局杀进程（禁 `taskkill /IM` / `pkill -f`），重型 GUI E2E 串行执行（`workers: 1, retries: 0`）。
-2. **反假绿防线**：UI 测试不仅查元素可见，还须校验裁切（`>= 95%`）、现代 CSS WCAG AA 对比度、`elementsFromPoint` 遮挡与 `requestfailed`，关键状态必须人工核对截图。
-3. **零猜测立项**：所有审计缺陷必须附 `[E2E实锤]` / `[白盒实锤]` 等标准证据标签与源码行号，未复现疑点单列，禁止空台账混出 `100 分 SHIP`。
-4. **改一点走 `T0`**：严禁在本地日常开发阶段无差别运行全量重型 E2E；使用 `select-tests.mjs` 基于变更半径精确执行。
-5. **代码即目录**：测试注解（`@TC-xxx @R0 @T0 @covers path`）随测试代码一起提交，由 `sync-catalog.mjs` 自动更新索引，彻底消灭过时僵尸表格。
+1. **宿主机零污染**：强制独立临时目录、`PORT=0`、禁用自动更新与全局杀进程；微变异强依赖基线校验、内存快照与字节级还原确认。
+2. **反假绿双保险**：静态禁绝空测试/永真断言/空 `catch`（`audit-tests --strict`），动态用微变异或真集成探针证明“改坏代码测试必挂”。
+3. **写审物理隔离与防死循环止损**：实现者或同上下文会话**绝不能**给自己的代码签字过关；重要功能与重构须导出 `blind-audit` 包由**零记忆独立审计者**按行号证据裁决。**严禁为单点 Bug 修复反复重跑全仓盲审**：单次发布周期全仓冷启动盲审封顶 **1 轮**（重大架构改动后最多补 1 轮）；主评审达标且仅剩明确单点 P0/P1 时，完成“精准修复 + 自动化回归单测 + 仅针对本次修复 Diff 的定向复核”即直接放行。
+4. **UI 全要素量化审图**：UI 测试不仅查可见性，还须核查 `>=95%` 裁切、真 CSS WCAG AA 对比度、`elementsFromPoint` 遮挡、`requestfailed` 与人眼审图。
+5. **零猜测立项**：台账与盲审报告中的每个开放缺陷均须附客观实证与精确 `文件:行号`，严禁空台账或 `PENDING` 签核单混出 `100 分 SHIP`。
+6. **多粒度精准执行**：单功能走 `--target` 与 `--git-diff`（秒级反馈），PR 走 `T1`，全量审计与发版走 `T2/T3`；`test-catalog.config.json` 支持按项目挂载任意语言/框架自定义适配器。

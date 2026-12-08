@@ -78,3 +78,26 @@ test("scaffold-catalog.mjs 支持 --json、minimal/full 模式，生成业务仓
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v3.0 六轮盲审回归：--name 含 $& / $$ 特殊替换序列时按字面量原样写入模板", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-scaf-r6-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "tests", "app.test.mjs"), 'test("a", () => {});\n');
+    const outDir = path.join(tmp, "docs", "testing");
+    const specialName = "app-$&-$$-demo";
+    execFileSync(
+      "node",
+      [scaffoldBin, "--repo", tmp, "--out", outDir, "--mode", "full", "--name", specialName],
+      { encoding: "utf8" }
+    );
+    const catalogMd = fs.readFileSync(path.join(outDir, "TEST-CATALOG.md"), "utf8");
+    const signoffMd = fs.readFileSync(path.join(outDir, "MANUAL-QA-SIGNOFF.md"), "utf8");
+    const ledgerMd = fs.readFileSync(path.join(outDir, "BUG-AUDIT-LEDGER.md"), "utf8");
+    assert.equal(catalogMd.includes(`\`${specialName}\``), true);
+    assert.equal(signoffMd.includes(`\`${specialName}\``), true);
+    assert.equal(ledgerMd.includes(`\`${specialName}\``), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

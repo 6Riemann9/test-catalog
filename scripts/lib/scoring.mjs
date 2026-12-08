@@ -31,7 +31,29 @@ export const DEFAULT_SCORING_CONFIG = {
 };
 
 /**
- * 校验评分配置合法性：禁止 null/非对象、负数扣分权重、非法基准分或越界放行阈值
+ * 严格解析有限数值，禁止 null / false / "" / 数组 被 Number() 静默强转成 0 破坏门禁
+ * @param {any} rawValue 待检值
+ * @param {string} fieldLabel 字段名
+ * @returns {number} 合法数字
+ */
+export function parseStrictFiniteNumber(rawValue, fieldLabel) {
+  if (typeof rawValue !== "number" || !Number.isFinite(rawValue)) {
+    throw new Error(`Invalid ${fieldLabel} (${JSON.stringify(rawValue)}): must be a finite number.`);
+  }
+  return rawValue;
+}
+
+/**
+ * 读取 JSON 文件并自动剥离 UTF-8 BOM
+ * @param {string} filePath 文件绝对路径
+ */
+export function readJsonStrippingBom(filePath) {
+  const rawText = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+  return JSON.parse(rawText);
+}
+
+/**
+ * 校验评分配置合法性：禁止 null/非对象/非数字、负数扣分权重、非法基准分或越界放行阈值
  * @param {any} raw 待校验原始 JSON 对象
  * @returns {typeof DEFAULT_SCORING_CONFIG} 校验并合并后的安全评分配置
  */
@@ -41,16 +63,18 @@ export function validateAndNormalizeScoringConfig(raw) {
   }
 
   const baseScore =
-    raw.baseScore === undefined ? DEFAULT_SCORING_CONFIG.baseScore : Number(raw.baseScore);
-  if (!Number.isFinite(baseScore) || baseScore <= 0) {
+    raw.baseScore === undefined
+      ? DEFAULT_SCORING_CONFIG.baseScore
+      : parseStrictFiniteNumber(raw.baseScore, "baseScore");
+  if (baseScore <= 0) {
     throw new Error(`Invalid baseScore (${raw.baseScore}): must be a finite number > 0.`);
   }
 
   const passThreshold =
     raw.passThreshold === undefined
       ? DEFAULT_SCORING_CONFIG.passThreshold
-      : Number(raw.passThreshold);
-  if (!Number.isFinite(passThreshold) || passThreshold < 0 || passThreshold > baseScore) {
+      : parseStrictFiniteNumber(raw.passThreshold, "passThreshold");
+  if (passThreshold < 0 || passThreshold > baseScore) {
     throw new Error(
       `Invalid passThreshold (${raw.passThreshold}): must be within [0, ${baseScore}].`
     );
@@ -72,8 +96,8 @@ export function validateAndNormalizeScoringConfig(raw) {
     const val =
       rawPenalties[level] === undefined
         ? DEFAULT_SCORING_CONFIG.penalties[level]
-        : Number(rawPenalties[level]);
-    if (!Number.isFinite(val) || val < 0) {
+        : parseStrictFiniteNumber(rawPenalties[level], `penalties.${level}`);
+    if (val < 0) {
       throw new Error(`Invalid penalties.${level} (${rawPenalties[level]}): must be >= 0.`);
     }
     penalties[level] = val;
@@ -114,8 +138,12 @@ export function loadScoringConfig(explicitConfigPath, fallbackDir) {
     };
   }
 
-  const raw = JSON.parse(fs.readFileSync(targetPath, "utf8"));
-  return validateAndNormalizeScoringConfig(raw);
+  const raw = readJsonStrippingBom(targetPath);
+  const targetScoring =
+    raw && typeof raw === "object" && !Array.isArray(raw) && raw.scoring !== undefined
+      ? raw.scoring
+      : raw;
+  return validateAndNormalizeScoringConfig(targetScoring);
 }
 
 /**

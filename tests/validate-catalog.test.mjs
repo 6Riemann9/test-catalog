@@ -236,3 +236,239 @@ test("台账门禁堵漏：N/A 与无缺陷 Fail 判 INCOMPLETE、次要列 TODO
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v3.0 三轮盲审回归：多行最终结论、UTF-8 BOM 与 C++/PHP/Zig 目录死链拦截", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-val-r3-"));
+  try {
+    const signoffPath = path.join(tmp, "SIGNOFF.md");
+    fs.writeFileSync(
+      signoffPath,
+      [
+        "\uFEFF# Signoff",
+        "| 编号 | 要点 | 结果 | 备注 |",
+        "|---|---|---|---|",
+        "| `MAN-01` | 功能 | `[x] 通过 [ ] 失败 [ ] N/A` | ok |",
+        "### 最终结论",
+        "- `[x] 准予放行（Ship）`",
+        "- `[ ] 打回阻塞（Block）`"
+      ].join("\n"),
+      "utf8"
+    );
+    const signoffRes = runValidate(["--signoff", signoffPath, "--release", "--fail-on-block", "--json"]);
+    assert.equal(signoffRes.status, 0, signoffRes.stdout);
+    assert.equal(JSON.parse(signoffRes.stdout).signoff.releaseStatus, "SHIP");
+
+    const catalogPath = path.join(tmp, "CATALOG.md");
+    fs.writeFileSync(
+      catalogPath,
+      [
+        "\uFEFF# 测试目录",
+        "| Case ID | 模块 | 测试摘要 | 风险等级 | 执行模式 | 分层 | 触发器 | 自动化映射 | 测试数据/Fixture | 历史 Bug/Anchor |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+        "| `TC-CPP-01` | Core | 计算校验 | `R1` | `自动` | `L1` | `T0` | `tests/missing_calc_test.cpp` | `—` | `—` |",
+        "| `TC-PHP-01` | Pay | 支付校验 | `R1` | `自动` | `L1` | `T0` | `OrderTest.php` | `—` | `—` |",
+        "| `TC-ZIG-01` | Math | 加法校验 | `R1` | `自动` | `L1` | `T0` | `math_test.zig` | `—` | `—` |"
+      ].join("\n"),
+      "utf8"
+    );
+    const deadLinkRes = runValidate(["--repo", tmp, "--catalog", catalogPath, "--strict", "--json"]);
+    assert.equal(deadLinkRes.status, 1);
+    const errs = JSON.parse(deadLinkRes.stdout).errors.join("\n");
+    assert.equal(errs.includes("tests/missing_calc_test.cpp"), true);
+    assert.equal(errs.includes("OrderTest.php"), true);
+    assert.equal(errs.includes("math_test.zig"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v3.0 四轮盲审回归：签核单表格/代码块含最终结论不抢先截断、4 列短汇总表不吞缺陷", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-val-r4-"));
+  try {
+    const signoffPath = path.join(tmp, "SIGNOFF-R4.md");
+    fs.writeFileSync(
+      signoffPath,
+      [
+        "# Signoff",
+        "| 编号 | 要点 | 结果 | 备注 |",
+        "|---|---|---|---|",
+        "| `MAN-01` | 支付主链路 | `[x] 通过 [ ] 失败 [ ] N/A` | 待最终结论复核 |",
+        "```markdown",
+        "### 最终结论",
+        "- `[x] 准予放行`",
+        "```",
+        "## 四、发版签核结论（最终结论）",
+        "- `[ ] 准予放行（Ship）`",
+        "- `[x] 打回阻塞（Block）`"
+      ].join("\n"),
+      "utf8"
+    );
+    const signoffRes = runValidate(["--signoff", signoffPath, "--release", "--fail-on-block", "--json"]);
+    assert.equal(signoffRes.status, 1);
+    assert.equal(JSON.parse(signoffRes.stdout).signoff.releaseStatus, "BLOCK");
+
+    const shortLedgerPath = path.join(tmp, "LEDGER-R4.md");
+    fs.writeFileSync(
+      shortLedgerPath,
+      [
+        "# 缺陷台账",
+        "| ID | 级别 | 摘要 | 状态 |",
+        "|---|---|---|---|",
+        "| P0-1 | P0 | 核心认证越权 [单测实锤] | 待修复 |"
+      ].join("\n"),
+      "utf8"
+    );
+    const shortRes = runValidate(["--ledger", shortLedgerPath, "--json"]);
+    assert.equal(shortRes.status, 0, shortRes.stdout);
+    const shortJson = JSON.parse(shortRes.stdout);
+    assert.equal(shortJson.errors.length, 0);
+    assert.equal(shortJson.ledger.activeCounts.P0, 1);
+    assert.equal(shortJson.ledger.gateDecision, "BLOCK");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v3.0 五轮盲审回归：签核单末行附注含最终结论不退化 PENDING，行内自闭合反引号不吞阻塞结论与缺陷", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-val-r5-"));
+  try {
+    const signoffShipNote = path.join(tmp, "SIGNOFF-SHIP-NOTE.md");
+    fs.writeFileSync(
+      signoffShipNote,
+      [
+        "# Signoff",
+        "| 编号 | 要点 | 结果 | 备注 |",
+        "|---|---|---|---|",
+        "| `MAN-01` | 支付主链路 | `[x] 通过 [ ] 失败 [ ] N/A` | 验证正常 |",
+        "## 四、发版签核结论",
+        "- `[x] 准予放行（Ship）`",
+        "- `[ ] 打回阻塞（Block）`",
+        "备注：本次最终结论由 QA 负责人核对存档。"
+      ].join("\n"),
+      "utf8"
+    );
+    const shipNoteRes = runValidate(["--signoff", signoffShipNote, "--release", "--fail-on-block", "--json"]);
+    assert.equal(shipNoteRes.status, 0, shipNoteRes.stdout + shipNoteRes.stderr);
+    assert.equal(JSON.parse(shipNoteRes.stdout).signoff.releaseStatus, "SHIP");
+
+    const inlineFenceSignoff = path.join(tmp, "SIGNOFF-INLINE-FENCE.md");
+    fs.writeFileSync(
+      inlineFenceSignoff,
+      [
+        "# Signoff",
+        "| 编号 | 要点 | 结果 | 备注 |",
+        "|---|---|---|---|",
+        "| `MAN-01` | 功能 | `[x] 通过 [ ] 失败 [ ] N/A` | ok |",
+        "```inline_fence``` 注意下文阻塞结论不应被围栏吞掉",
+        "## 四、发版签核结论",
+        "- `[ ] 准予放行（Ship）`",
+        "- `[x] 打回阻塞（Block）`"
+      ].join("\n"),
+      "utf8"
+    );
+    const inlineFenceSignoffRes = runValidate(["--signoff", inlineFenceSignoff, "--release", "--fail-on-block", "--json"]);
+    assert.equal(inlineFenceSignoffRes.status, 1);
+    assert.equal(JSON.parse(inlineFenceSignoffRes.stdout).signoff.releaseStatus, "BLOCK");
+
+    const inlineFenceLedger = path.join(tmp, "LEDGER-INLINE-FENCE.md");
+    fs.writeFileSync(
+      inlineFenceLedger,
+      [
+        "# 缺陷台账",
+        "```inline_tag``` 摘要行内示例不应吞掉真实阻塞缺陷",
+        "| ID | 级别 | 摘要 | 状态 |",
+        "|---|---|---|---|",
+        "| P0-1 | P0 | 核心越权未拦截 [单测实锤] | 待修复 |"
+      ].join("\n"),
+      "utf8"
+    );
+    const inlineFenceLedgerRes = runValidate(["--ledger", inlineFenceLedger, "--json"]);
+    assert.equal(inlineFenceLedgerRes.status, 0, inlineFenceLedgerRes.stdout);
+    const inlineFenceLedgerJson = JSON.parse(inlineFenceLedgerRes.stdout);
+    assert.equal(inlineFenceLedgerJson.ledger.activeCounts.P0, 1);
+    assert.equal(inlineFenceLedgerJson.ledger.gateDecision, "BLOCK");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v3.0 七轮盲审回归：测试目录引用 ../../outside.md 越出仓库根边界必须报错拦截", () => {
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), "tc-val-outer-"));
+  try {
+    const subRepo = path.join(outer, "inner-repo");
+    fs.mkdirSync(subRepo, { recursive: true });
+    // 故意在仓外真实创建目标文件，确认哪怕物理存在也必须因越界被拦截
+    fs.writeFileSync(path.join(outer, "outside.md"), "# secret\n", "utf8");
+    const catPath = path.join(subRepo, "TEST-CATALOG.md");
+    fs.writeFileSync(
+      catPath,
+      [
+        "# 目录",
+        "| Case ID | 模块 | 测试摘要 | 风险等级 | 执行模式 | 分层 | 触发器 | 自动化映射 | 测试数据/Fixture | 历史 Bug/Anchor |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+        "| `TC-ESC-01` | Sec | 越界引用 | `R0` | `自动` | `L1` | `T0` | `../outside.md` | `—` | `—` |"
+      ].join("\n"),
+      "utf8"
+    );
+    const escRes = runValidate(["--repo", subRepo, "--catalog", catPath, "--strict", "--json"]);
+    assert.equal(escRes.status, 1);
+    const errText = JSON.parse(escRes.stdout).errors.join("\n");
+    assert.equal(errText.includes("越出仓库根目录边界"), true);
+  } finally {
+    fs.rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test("v3.0 八轮盲审回归：仓库内指向仓外的符号/Junction 链接引用必须被 realpath 拦截", () => {
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), "tc-val-sym-outer-"));
+  try {
+    const outsideDir = path.join(outer, "outside-secret");
+    const subRepo = path.join(outer, "sym-repo");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(path.join(subRepo, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "leak.mjs"), "export const secret = 42;\n", "utf8");
+
+    const linkPath = path.join(subRepo, "tests", "ext-link");
+    // Windows 下无需管理员权限即可使用 junction，POSIX 下使用标准目录符号链接
+    fs.symlinkSync(outsideDir, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+    const catPath = path.join(subRepo, "TEST-CATALOG.md");
+    fs.writeFileSync(
+      catPath,
+      [
+        "# 目录",
+        "| Case ID | 模块 | 测试摘要 | 风险等级 | 执行模式 | 分层 | 触发器 | 自动化映射 | 测试数据/Fixture | 历史 Bug/Anchor |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+        "| `TC-SYM-01` | Sec | 软链逃逸引用 | `R0` | `自动` | `L1` | `T0` | `tests/ext-link/leak.mjs` | `—` | `—` |"
+      ].join("\n"),
+      "utf8"
+    );
+
+    const symRes = runValidate(["--repo", subRepo, "--catalog", catPath, "--strict", "--json"]);
+    assert.equal(symRes.status, 1);
+    const symErrText = JSON.parse(symRes.stdout).errors.join("\n");
+    assert.equal(symErrText.includes("越出仓库根目录边界"), true);
+
+    // 子目录（docs/testing/TEST-CATALOG.md）引用仓库内指向仓外符号链接时，同样必须精确报“越出仓库根目录边界”而非“不存在”
+    const nestedDir = path.join(subRepo, "docs", "testing");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const nestedCatPath = path.join(nestedDir, "TEST-CATALOG.md");
+    fs.writeFileSync(
+      nestedCatPath,
+      [
+        "# 子目录测试目录",
+        "| Case ID | 模块 | 测试摘要 | 风险等级 | 执行模式 | 分层 | 触发器 | 自动化映射 | 测试数据/Fixture | 历史 Bug/Anchor |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+        "| `TC-SYM-02` | Sec | 子目录软链逃逸 | `R0` | `自动` | `L1` | `T0` | `tests/ext-link/leak.mjs` | `—` | `—` |"
+      ].join("\n"),
+      "utf8"
+    );
+    const nestedSymRes = runValidate(["--repo", subRepo, "--catalog", nestedCatPath, "--strict", "--json"]);
+    assert.equal(nestedSymRes.status, 1);
+    const nestedErrText = JSON.parse(nestedSymRes.stdout).errors.join("\n");
+    assert.equal(nestedErrText.includes("越出仓库根目录边界"), true);
+    assert.equal(nestedErrText.includes("引用路径不存在"), false);
+  } finally {
+    fs.rmSync(outer, { recursive: true, force: true });
+  }
+});

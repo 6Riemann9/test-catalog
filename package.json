@@ -1,18 +1,23 @@
 {
   "name": "test-catalog-skill",
-  "version": "2.1.0",
-  "description": "面向工程与 AI Agent 项目的代码即目录、4 模态路由、反假绿 UI 探针与零污染测试治理 Skill 套件",
+  "version": "3.0.0",
+  "description": "面向多语言、多粒度的零依赖抗假绿测试验证、增量微变异、零记忆盲审与测试治理生态工具与 Skill 套件",
   "type": "module",
   "private": true,
   "license": "MIT",
+  "bin": {
+    "test-catalog": "./bin/test-catalog.mjs"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "test": "node scripts/run-tests.mjs",
-    "test:scripts": "node --test tests/markdown-table.test.mjs tests/repo-detect.test.mjs tests/scaffold-catalog.test.mjs tests/validate-catalog.test.mjs tests/select-tests.test.mjs tests/sync-catalog.test.mjs",
+    "test:scripts": "node --test tests/markdown-table.test.mjs tests/repo-detect.test.mjs tests/scaffold-catalog.test.mjs tests/validate-catalog.test.mjs tests/select-tests.test.mjs tests/sync-catalog.test.mjs tests/code-lexer.test.mjs tests/audit-tests.test.mjs tests/mutate-probe.test.mjs tests/blind-audit.test.mjs tests/cli-and-adapters.test.mjs",
     "test:resources": "node --test tests/worst-case-fixtures.test.mjs tests/ui-invariants.test.mjs",
     "typecheck": "npx -y --package=typescript@5 tsc --noEmit",
+    "audit:self": "node bin/test-catalog.mjs audit-tests --repo . --strict",
+    "mutate:self": "node bin/test-catalog.mjs mutate --repo . --target scripts/lib/scoring.mjs --cmd \"node --test tests/validate-catalog.test.mjs\" --max-mutants 8 --min-score 75 --run",
     "check": "npm run typecheck && npm test"
   }
 }

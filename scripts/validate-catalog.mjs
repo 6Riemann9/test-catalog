@@ -11,6 +11,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
 import {
   extractPathTokens,
   hasPlaceholder,
@@ -34,18 +35,6 @@ function isFailedEvidenceResult(text) {
     .replace(/\b0\s*(?:failed|failures?|errors?)\b/gi, " ")
     .replace(/\b0\s*个?(?:失败|错误|不通过)/g, " ");
   return /(?:^|\b)(?:fail|failed|error)(?:\b|$)|失败|不通过/i.test(withoutZeroCounters);
-}
-
-/**
- * 安全读取选项后续值，禁止把相邻的 --flag 误吞为路径参数
- */
-function readFlagValue(argv, index, flagName) {
-  const next = argv[index + 1];
-  if (!next || next.startsWith("-")) {
-    console.error(`Missing or invalid value for ${flagName} (got "${next || ""}")`);
-    process.exit(1);
-  }
-  return next;
 }
 
 /**
@@ -74,27 +63,27 @@ function parseArgs(argv) {
       args.catalog = readFlagValue(argv, i, "--catalog");
       i += 1;
     } else if (token.startsWith("--catalog=")) {
-      args.catalog = token.slice("--catalog=".length);
+      args.catalog = readInlineFlagValue(token, "--catalog=");
     } else if (token === "--ledger") {
       args.ledger = readFlagValue(argv, i, "--ledger");
       i += 1;
     } else if (token.startsWith("--ledger=")) {
-      args.ledger = token.slice("--ledger=".length);
+      args.ledger = readInlineFlagValue(token, "--ledger=");
     } else if (token === "--signoff") {
       args.signoff = readFlagValue(argv, i, "--signoff");
       i += 1;
     } else if (token.startsWith("--signoff=")) {
-      args.signoff = token.slice("--signoff=".length);
+      args.signoff = readInlineFlagValue(token, "--signoff=");
     } else if (token === "--repo") {
       args.repo = readFlagValue(argv, i, "--repo");
       i += 1;
     } else if (token.startsWith("--repo=")) {
-      args.repo = token.slice("--repo=".length);
+      args.repo = readInlineFlagValue(token, "--repo=");
     } else if (token === "--config") {
       args.config = readFlagValue(argv, i, "--config");
       i += 1;
     } else if (token.startsWith("--config=")) {
-      args.config = token.slice("--config=".length);
+      args.config = readInlineFlagValue(token, "--config=");
     } else if (token === "-h" || token === "--help") {
       console.log(
         "Usage: node validate-catalog.mjs [--catalog <path>] [--ledger <path>] [--signoff <path>] [--repo <dir>] [--config <json>] [--strict] [--release] [--fail-on-block] [--json]"
@@ -123,18 +112,41 @@ function parseArgs(argv) {
  * @param {{ char: string, len: number } | null} fenceState 当前围栏状态
  */
 function updateFenceState(line, fenceState) {
-  const m = /^\s*(`{3,}|~{3,})/.exec(line);
+  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
   if (!m) return { insideFence: Boolean(fenceState), nextState: fenceState, isFenceLine: false };
   const marker = m[1];
   const ch = marker[0];
   const len = marker.length;
+  const tail = m[2] || "";
   if (!fenceState) {
+    if ((ch === "`" && tail.includes("`")) || (ch === "~" && tail.includes("~".repeat(len)))) {
+      return { insideFence: false, nextState: null, isFenceLine: false };
+    }
     return { insideFence: true, nextState: { char: ch, len }, isFenceLine: true };
   }
-  if (fenceState.char === ch && len >= fenceState.len) {
+  if (fenceState.char === ch && len >= fenceState.len && /^\s*$/.test(tail)) {
     return { insideFence: true, nextState: null, isFenceLine: true };
   }
   return { insideFence: true, nextState: fenceState, isFenceLine: false };
+}
+
+function isPathWithin(baseDir, targetPath) {
+  const rel = path.relative(baseDir, targetPath);
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isInsideRepo(absRoot, candidate) {
+  if (!isPathWithin(absRoot, candidate)) return false;
+  if (fs.existsSync(candidate)) {
+    try {
+      const realRoot = fs.existsSync(absRoot) ? fs.realpathSync.native(absRoot) : absRoot;
+      const realCandidate = fs.realpathSync.native(candidate);
+      return isPathWithin(realRoot, realCandidate);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -143,6 +155,7 @@ function updateFenceState(line, fenceState) {
 function validateCatalogFile(catalogPath, repoRoot, strict, release) {
   const errors = [];
   const warnings = [];
+  const absRepoRoot = repoRoot ? path.resolve(repoRoot) : null;
   if (!fs.existsSync(catalogPath)) {
     return {
       errors: [`Catalog file not found: ${catalogPath}`],
@@ -151,7 +164,7 @@ function validateCatalogFile(catalogPath, repoRoot, strict, release) {
     };
   }
 
-  const lines = fs.readFileSync(catalogPath, "utf8").split(/\r?\n/);
+  const lines = fs.readFileSync(catalogPath, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
   const seenIds = new Map();
   const stats = {
     totalCases: 0,
@@ -279,12 +292,23 @@ function validateCatalogFile(catalogPath, repoRoot, strict, release) {
       else warnings.push(msg);
     }
 
-    if (repoRoot && !hasPlaceholder(refRaw)) {
+    if (absRepoRoot && !hasPlaceholder(refRaw)) {
+      const catalogDir = path.dirname(catalogPath);
       for (const relPath of extractPathTokens(refRaw)) {
         stats.checkedPaths += 1;
-        const fromRepo = path.resolve(repoRoot, relPath);
-        const fromCatalogDir = path.resolve(path.dirname(catalogPath), relPath);
-        if (!fs.existsSync(fromRepo) && !fs.existsSync(fromCatalogDir)) {
+        const fromRepo = path.resolve(absRepoRoot, relPath);
+        const fromCatalogDir = path.resolve(catalogDir, relPath);
+        const repoExists = fs.existsSync(fromRepo);
+        const catExists = fs.existsSync(fromCatalogDir);
+        const insideRepo = isInsideRepo(absRepoRoot, fromRepo);
+        const insideCat = isInsideRepo(absRepoRoot, fromCatalogDir);
+        if ((!insideRepo && !insideCat) || (repoExists && !insideRepo) || (catExists && !insideCat)) {
+          errors.push(`L${lineNo} (${rawId}): 引用路径越出仓库根目录边界 -> "${relPath}"`);
+          continue;
+        }
+        const validRepoHit = insideRepo && repoExists;
+        const validCatHit = insideCat && catExists;
+        if (!validRepoHit && !validCatHit) {
           errors.push(`L${lineNo} (${rawId}): 引用路径不存在 -> "${relPath}"`);
         }
       }
@@ -321,7 +345,7 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
     };
   }
 
-  const lines = fs.readFileSync(ledgerPath, "utf8").split(/\r?\n/);
+  const lines = fs.readFileSync(ledgerPath, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
   const items = [];
   const seenDefectIds = new Map();
 
@@ -501,9 +525,11 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
       const cellId = stripBackticks(cells[sumColIdx.id ?? 0]);
       if (!/^(P[0-3]-\d+|BUG-\d+)$/.test(cellId)) continue;
 
-      const descCell = stripBackticks(cells[sumColIdx.desc ?? 4] || "");
+      const rawDescIdx = sumColIdx.desc ?? (cells.length > 4 ? 4 : cells.length - 1);
+      const descCell = stripBackticks(cells[rawDescIdx] || "");
       const hasRowPlaceholder = hasPlaceholder(line);
-      const isTemplatePlaceholderRow = hasPlaceholder(cellId) || !descCell || hasPlaceholder(descCell);
+      const nonIdBlank = cells.slice(1).every((c) => !stripBackticks(c) || hasPlaceholder(c));
+      const isTemplatePlaceholderRow = hasPlaceholder(cellId) || hasPlaceholder(descCell) || nonIdBlank;
 
       if (isTemplatePlaceholderRow) {
         if (strict || release) {
@@ -611,7 +637,7 @@ function validateSignoffFile(signoffPath, release) {
     };
   }
 
-  const content = fs.readFileSync(signoffPath, "utf8");
+  const content = fs.readFileSync(signoffPath, "utf8").replace(/^\uFEFF/, "");
   const lines = content.split(/\r?\n/);
 
   let passed = 0;
@@ -671,12 +697,46 @@ function validateSignoffFile(signoffPath, release) {
     }
   }
 
-  // 最终结论仅匹配总结区 "- **最终结论**：" 行，绝不混入表格统计
-  const conclusionLine =
-    lines.find((l) => /最终结论/.test(l)) || content;
-  const hitBlock = /\[x\]\s*打回阻塞/i.test(conclusionLine);
-  const hitShip = /\[x\]\s*准予放行/i.test(conclusionLine);
-  const hitCond = /\[x\]\s*带条件放行/i.test(conclusionLine);
+  // 先过滤全部围栏代码块与 Markdown 表格行，再从末尾提取“最终结论”段落，防止代码样例或表格备注抢先截断
+  let cFence = null;
+  const safeSignoffLines = [];
+  for (const l of lines) {
+    const f = updateFenceState(l, cFence);
+    cFence = f.nextState;
+    if (f.insideFence || f.isFenceLine || splitTableRow(l)) continue;
+    safeSignoffLines.push(l);
+  }
+  const hasDecisionBox = (text) => /\[[ xX]\]\s*(?:打回阻塞|准予放行|带条件放行)/.test(text);
+  const collectWindow = (startIdx) => {
+    const collected = [];
+    for (let k = startIdx; k < Math.min(safeSignoffLines.length, startIdx + 6); k += 1) {
+      const l = safeSignoffLines[k];
+      if (k > startIdx && /^\s*#{1,6}\s/.test(l)) break;
+      collected.push(l);
+    }
+    return collected.join("\n");
+  };
+
+  let conclusionIdx = -1;
+  // 优先定位紧随复选框裁决选项的“最终结论”区块，防止文末备注再次提及“最终结论”引起误裁
+  for (let idx = safeSignoffLines.length - 1; idx >= 0; idx -= 1) {
+    if (/最终结论/.test(safeSignoffLines[idx]) && hasDecisionBox(collectWindow(idx))) {
+      conclusionIdx = idx;
+      break;
+    }
+  }
+  if (conclusionIdx < 0) {
+    for (let idx = safeSignoffLines.length - 1; idx >= 0; idx -= 1) {
+      if (/^\s*(?:#{1,6}\s|[-*]\s*\*\*|\*\*).*最终结论/.test(safeSignoffLines[idx])) {
+        conclusionIdx = idx;
+        break;
+      }
+    }
+  }
+  const conclusionBlock = conclusionIdx >= 0 ? collectWindow(conclusionIdx) : safeSignoffLines.join("\n");
+  const hitBlock = /\[x\]\s*打回阻塞/i.test(conclusionBlock);
+  const hitShip = /\[x\]\s*准予放行/i.test(conclusionBlock);
+  const hitCond = /\[x\]\s*带条件放行/i.test(conclusionBlock);
 
   if ([hitBlock, hitShip, hitCond].filter(Boolean).length > 1) {
     errors.push("人工签核单最终结论同时勾选了多个互斥结论选项。");
@@ -789,4 +849,9 @@ function main() {
   }
 }
 
-main();
+try {
+  main();
+} catch (err) {
+  console.error(`[validate-catalog] 错误: ${err?.message || err}`);
+  process.exit(1);
+}

@@ -38,10 +38,10 @@ const ROOT_CONFIG_RE =
   /^(?:playwright|vitest|jest|eslint|prettier|tailwind|vite|next|nuxt|svelte|astro)\.config\.(?:ts|tsx|mts|cts|mjs|cjs|js)$/i;
 
 const ROOT_TEST_FILE_RE =
-  /^(?:[\p{L}\p{N}_.-]+\.(?:test|spec|e2e|cy)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)|test_[\p{L}\p{N}_.-]+\.py|[\p{L}\p{N}_.-]+_(?:test|e2e)\.(?:py|go)|[\p{L}\p{N}_.-]+_test\.dart)$/iu;
+  /^(?:[\p{L}\p{N}_.-]+\.(?:test|spec|e2e|cy)\.(?:tsx|ts|mts|cts|jsx|js|mjs|cjs)|test_[\p{L}\p{N}_.-]+\.py|[\p{L}\p{N}_.-]+_(?:test|e2e)\.(?:py|go)|[\p{L}\p{N}_.-]+_test\.(?:dart|zig)|[\p{L}\p{N}_.-]+(?:Tests?|Test)\.php|[\p{L}\p{N}_.-]+(?:_spec|_test)\.rb|(?:[\p{L}\p{N}_.-]+(?:_test|_unittest)|Test[\p{L}\p{N}_]*)\.(?:cpp|cxx|cc|c))$/iu;
 
 const SUBPATH_TOKEN_RE =
-  /(?:^|[\s`(\[,，、：:（【《])([\p{L}\p{N}_.@-]+(?:\/[\p{L}\p{N}_.@-]+)+\.(?:ts|tsx|mts|cts|mjs|cjs|js|jsx|py|rs|go|java|kt|cs|swift|dart|sh|ps1|md|yml|yaml|json|toml|ini))(?:#[^\s`\])）,，、：:）】》|]*)?/gu;
+  /(?:^|[\s`(\[,，、：:（【《])([\p{L}\p{N}_.@-]+(?:\/[\p{L}\p{N}_.@-]+)+\.(?:tsx|ts|mts|cts|mjs|cjs|jsx|js|py|rs|go|java|kt|cs|swift|dart|php|rb|cpp|cxx|cc|c|hpp|h|zig|sh|ps1|md|yaml|yml|json|toml|ini))(?=$|[\s`\])）,，、：:）】》|#])(?:#[^\s`\])）,，、：:）】》|]*)?/gu;
 
 const BARE_TOKEN_RE =
   /(?:^|[\s`(\[,，、：:（【《])([\p{L}\p{N}_.-]+(?:#[^\s`\])）,，、：:）】》|]*)?)(?=$|[\s`)\],，、：:）】》|])/gu;

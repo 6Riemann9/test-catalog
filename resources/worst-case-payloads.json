@@ -1,0 +1,52 @@
+{
+  "$schema_note": "跨语言通用极端载荷夹具库（Python / Go / Rust / Java / C# / PHP / Ruby / JS / TS 可直接解析消费）",
+  "version": "3.0.0",
+  "extremeStrings": {
+    "empty": "",
+    "whitespaceOnly": "   \t\r\n  ",
+    "zeroWidthChars": "foo\u200bbar\ufeffbaz\u200dqux",
+    "rtlOverride": "invoice_\u202egnp.exe",
+    "emojiZwj": "👨‍👩‍👧‍👦🚀🔥🏳️‍🌈",
+    "cjkMixedPunctuation": "测试路径：src/模块（一）/配置，请勿误截断！",
+    "falsePositiveEvidenceCounter": "27 passed / 0 failed (0 errors)",
+    "markdownTableEscapes": "col1 \\| col2 || `a || b` \\\\| `unclosed",
+    "sqlInjection": "admin' OR '1'='1'; DROP TABLE users;--",
+    "xssPayload": "<img src=x onerror=\"alert(1)\"><script>window.__xss=1</script>",
+    "pathTraversal": "../../../../etc/passwd\\..\\..\\Windows\\win.ini",
+    "crlfHeaderInjection": "ok\r\nX-Injected: evil\r\n\r\nbody",
+    "templateInjection": "{{7*7}} ${process.env.SECRET} #{7*7} {{TODO:fake}}",
+    "nullByte": "safe.txt\u0000.exe"
+  },
+  "boundaryNumbers": [
+    0,
+    -0,
+    1,
+    -1,
+    0.1,
+    0.2,
+    0.30000000000000004,
+    2147483647,
+    -2147483648,
+    9007199254740991,
+    -9007199254740991
+  ],
+  "fakeSecrets": {
+    "openaiStylePlaceholder": "sk-proj-FAKE0000000000000000000000000000000000000000",
+    "githubPatPlaceholder": "ghp_FAKE0000000000000000000000000000000000",
+    "awsAccessKeyPlaceholder": "AKIAIOSFODNN7EXAMPLE",
+    "bearerPlaceholder": "Bearer FAKE_JWT_HEADER.FAKE_PAYLOAD.FAKE_SIGNATURE"
+  },
+  "corruptedJsonlLines": [
+    "{\"ok\":true,\"step\":1}",
+    "{broken-json-missing-quote: true",
+    "",
+    "null",
+    "{\"nested\": [1, 2,",
+    "{\"ok\":true,\"step\":2,\"note\":\"recovered-after-corruption\"}"
+  ],
+  "encodingEdgeCases": {
+    "utf8BomHex": "EFBBBF",
+    "crlfText": "line1\r\nline2\r\n",
+    "surrogateEmojiBytes": "🚀_中文_ABC"
+  }
+}

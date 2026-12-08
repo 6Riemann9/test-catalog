@@ -86,6 +86,156 @@ test("对本仓库自身执行 sync-catalog --dry-run：不误抓单测夹具字
       encoding: "utf8"
     })
   );
-  // 本仓 8 个测试文件均为无外层显式注解的普通单测，应稳定为 8 条兜底 HASH ID，绝不混入字符串夹具
-  assert.equal(res.syncedCases, 8);
+  // 本仓全部测试文件均带 @covers 注解且不含直接 @TC 声明，应动态对齐 tests/*.test.mjs 总数并稳定为 HASH ID
+  const expectedFiles = fs
+    .readdirSync(path.join(skillRoot, "tests"))
+    .filter((f) => f.endsWith(".test.mjs")).length;
+  assert.equal(res.syncedCases, expectedFiles);
+  assert.deepEqual(res.duplicateWarnings, []);
+});
+
+test("v3.0 三轮盲审回归：多行模板/Python三引号伪标签防注入，Java/PHP/Zig 跨语言声明抽题", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-sync-r3-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "tests"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "test-catalog.config.json"),
+      JSON.stringify({
+        adapters: [{ name: "Zig", extensions: [".zig"], testPattern: "_test\\.zig$", unitCommand: "zig test {{files}}" }]
+      })
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "injection.test.mjs"),
+      [
+        "const tpl = `",
+        "// @TC-FAKE-MULTI-1 这在多行模板内不应入库",
+        "`;",
+        "/** @TC-JS-REAL @R0 @T0 */",
+        'test("真实模板测试", () => {});'
+      ].join("\n")
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "test_py_tri.py"),
+      [
+        'doc = """',
+        "# @TC-FAKE-PY-TRIPLE 假标签",
+        '"""',
+        "single_doc = '''",
+        "# @TC-FAKE-SINGLE 单引号假标签",
+        "'''",
+        "# @TC-PY-REAL @R1 @T0",
+        "def test_py_real():",
+        "    assert 1 == 1"
+      ].join("\n")
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "decl_title.test.mjs"),
+      'test("退出清理会话 @TC-DECL-TITLE @R1 @T1", () => {});\n'
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "OrderTests.java"),
+      "@TC-JAVA-01 @R0 @T0\n// @TC-JAVA-REAL @R0 @T0\n@Test\npublic void calcOrderTest() {}\n"
+    );
+    // 清理多余非注释行避免歧义
+    fs.writeFileSync(
+      path.join(tmp, "tests", "OrderTests.java"),
+      "// @TC-JAVA-REAL @R0 @T0\n@Test\npublic void calcOrderTest() {}\n"
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "PayTest.php"),
+      "<?php\n// @TC-PHP-REAL @R1 @T0\npublic function testPayment() {}\n"
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "math_test.zig"),
+      '// @TC-ZIG-REAL @R1 @T0\ntest "add numbers" {}\n'
+    );
+
+    const outDir = path.join(tmp, "docs", "testing");
+    execFileSync("node", [scaffoldBin, "--repo", tmp, "--out", outDir], { encoding: "utf8" });
+    const catalogPath = path.join(outDir, "TEST-CATALOG.md");
+    const syncJson = JSON.parse(
+      execFileSync("node", [syncBin, "--repo", tmp, "--catalog", catalogPath, "--json"], { encoding: "utf8" })
+    );
+    const md = fs.readFileSync(catalogPath, "utf8");
+    assert.equal(syncJson.syncedCases, 6);
+    assert.equal(md.includes("TC-FAKE-MULTI-1"), false);
+    assert.equal(md.includes("TC-FAKE-PY-TRIPLE"), false);
+    assert.equal(md.includes("TC-FAKE-SINGLE"), false);
+    assert.equal(md.includes("TC-DECL-TITLE"), true);
+    assert.equal(md.includes("TC-JS-REAL"), true);
+    assert.equal(md.includes("TC-PY-REAL"), true);
+    assert.equal(md.includes("calcOrderTest"), true);
+    assert.equal(md.includes("testPayment"), true);
+    assert.equal(md.includes("add numbers"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v3.0 六轮盲审回归：支持 Ruby RSpec 无括号 it \"...\" do 注解及标题反向同步", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-sync-r6-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "spec"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "spec", "order_spec.rb"),
+      [
+        'it "计算订单税费 @TC-RB-01 @R1 @T0" do',
+        "  expect(calc(10)).to eq(12)",
+        "end",
+        "",
+        "# @TC-RB-02 @R1 @T0",
+        'it "退款幂等校验" do',
+        "  expect(refund(1)).to eq(true)",
+        "end"
+      ].join("\n"),
+      "utf8"
+    );
+
+    const outDir = path.join(tmp, "docs", "testing");
+    execFileSync("node", [scaffoldBin, "--repo", tmp, "--out", outDir], { encoding: "utf8" });
+    const catalogPath = path.join(outDir, "TEST-CATALOG.md");
+    const syncJson = JSON.parse(
+      execFileSync("node", [syncBin, "--repo", tmp, "--catalog", catalogPath, "--json"], { encoding: "utf8" })
+    );
+    const md = fs.readFileSync(catalogPath, "utf8");
+    assert.equal(syncJson.syncedCases, 2);
+    assert.equal(md.includes("TC-RB-01"), true);
+    assert.equal(md.includes("计算订单税费"), true);
+    assert.equal(md.includes("TC-RB-02"), true);
+    assert.equal(md.includes("退款幂等校验"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v3.0 七轮盲审回归：支持 Python async def test_ 与 Kotlin suspend fun 反引号标题同步", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-sync-r7-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "tests"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "tests", "test_async_py.py"),
+      "# @TC-PY-ASYNC @R1 @T0\nasync def test_async_flow():\n    assert True\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "OrderFlowTests.kt"),
+      "// @TC-KT-SUSP @R1 @T0\n@Test suspend fun `sync order`() { assertEquals(1, 1) }\n",
+      "utf8"
+    );
+
+    const outDir = path.join(tmp, "docs", "testing");
+    execFileSync("node", [scaffoldBin, "--repo", tmp, "--out", outDir], { encoding: "utf8" });
+    const catalogPath = path.join(outDir, "TEST-CATALOG.md");
+    const syncJson = JSON.parse(
+      execFileSync("node", [syncBin, "--repo", tmp, "--catalog", catalogPath, "--json"], { encoding: "utf8" })
+    );
+    const md = fs.readFileSync(catalogPath, "utf8");
+    assert.equal(syncJson.syncedCases, 2);
+    assert.equal(md.includes("TC-PY-ASYNC"), true);
+    assert.equal(md.includes("test_async_flow"), true);
+    assert.equal(md.includes("TC-KT-SUSP"), true);
+    assert.equal(md.includes("sync order"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -250,4 +250,17 @@ test("对本仓库自身狗食校验：不再误把字符串夹具中的注解�
     res.selectedUnitTests.some((u) => u.file === "tests/sync-catalog.test.mjs"),
     false
   );
+
+  // 五轮回归：select CLI --target <单源码> 必须仅命中直接关联测试，绝不拉入无关 T0 测试
+  const targetRes = JSON.parse(
+    execFileSync(
+      "node",
+      [selectBin, "--repo", skillRoot, "--tier", "T0", "--target", "scripts/lib/scoring.mjs", "--json"],
+      { encoding: "utf8" }
+    )
+  );
+  assert.deepEqual(
+    targetRes.selectedUnitTests.map((u) => u.file),
+    ["tests/validate-catalog.test.mjs"]
+  );
 });

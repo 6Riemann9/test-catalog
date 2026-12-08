@@ -10,26 +10,21 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { detectRepoAssets } from "./lib/repo-detect.mjs";
+import { buildSuggestedCommands } from "./lib/test-selector.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(__dirname, "..");
 const templatesDir = path.join(skillRoot, "templates");
-
-function readFlagValue(argv, index, flagName) {
-  const next = argv[index + 1];
-  if (!next || next.startsWith("-")) {
-    console.error(`Missing or invalid value for ${flagName} (got "${next || ""}")`);
-    process.exit(1);
-  }
-  return next;
-}
 
 function parseArgs(argv) {
   const args = {
     repo: process.cwd(),
     out: null,
     name: null,
+    config: null,
     mode: "minimal",
     force: false,
     json: false
@@ -41,22 +36,26 @@ function parseArgs(argv) {
     else if (token === "--repo") {
       args.repo = readFlagValue(argv, i, "--repo");
       i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = token.slice("--repo=".length);
+    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
     else if (token === "--out") {
       args.out = readFlagValue(argv, i, "--out");
       i += 1;
-    } else if (token.startsWith("--out=")) args.out = token.slice("--out=".length);
+    } else if (token.startsWith("--out=")) args.out = readInlineFlagValue(token, "--out=");
     else if (token === "--name") {
       args.name = readFlagValue(argv, i, "--name");
       i += 1;
-    } else if (token.startsWith("--name=")) args.name = token.slice("--name=".length);
+    } else if (token.startsWith("--name=")) args.name = readInlineFlagValue(token, "--name=");
     else if (token === "--mode") {
       args.mode = readFlagValue(argv, i, "--mode");
       i += 1;
-    } else if (token.startsWith("--mode=")) args.mode = token.slice("--mode=".length);
+    } else if (token.startsWith("--mode=")) args.mode = readInlineFlagValue(token, "--mode=");
+    else if (token === "--config") {
+      args.config = readFlagValue(argv, i, "--config");
+      i += 1;
+    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
     else if (token === "-h" || token === "--help") {
       console.log(
-        "Usage: node scaffold-catalog.mjs --repo <repoDir> [--out <outDir>] [--name <projectName>] [--mode minimal|full] [--force] [--json]"
+        "Usage: node scaffold-catalog.mjs --repo <repoDir> [--out <outDir>] [--name <projectName>] [--config <json>] [--mode minimal|full] [--force] [--json]"
       );
       process.exit(0);
     } else {
@@ -73,34 +72,24 @@ function parseArgs(argv) {
   return args;
 }
 
-function quoteShellArg(arg) {
-  if (/^[A-Za-z0-9_./:-]+$/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '\\"')}"`;
-}
-
-/**
- * 基于真实栈构建目标仓可直接执行的 T0/T1/T2 门禁命令（绝不写入不可执行的字面量占位或全量 E2E）
- */
-function buildCommandSummaries(recon) {
-  const { commands, packageManager, assets, jsRunners } = recon;
+function buildCommandSummaries(recon, adapters = []) {
+  const { commands, packageManager, assets } = recon;
   const fallbackUnit = packageManager === "npm" ? "npm test" : `${packageManager} test`;
-  const pmExec =
-    packageManager === "pnpm" ? "pnpm exec" : packageManager === "bun" ? "bunx" : "npx";
 
-  // T0：仅跑首条轻量静态检查 + 首个定向单测（安全加引号，兼容 .mts/.cts）
-  let singleUnitCmd = commands.l1l2Unit[0] || fallbackUnit;
+  // T0：复用选测引擎对首个单测文件生成跨语言原生定向命令（不再将 .go/.rs/.py 误拼到 vitest）
+  let t0 = "";
   if (assets.unitTests.length > 0) {
-    const first = assets.unitTests[0];
-    const qFirst = quoteShellArg(first);
-    if (first.endsWith(".py")) singleUnitCmd = `pytest ${qFirst}`;
-    else if (jsRunners.includes("vitest")) singleUnitCmd = `${pmExec} vitest run ${qFirst}`;
-    else if (jsRunners.includes("jest")) singleUnitCmd = `${pmExec} jest ${qFirst}`;
-    else if (/\.(?:mjs|cjs|mts|cts|js|ts)$/.test(first) && jsRunners.includes("node-test")) {
-      singleUnitCmd = `node --test ${qFirst}`;
-    }
+    t0 = buildSuggestedCommands(
+      recon,
+      "T0",
+      [{ file: assets.unitTests[0] }],
+      [],
+      adapters
+    ).join(" && ");
   }
-
-  const t0 = [commands.l0Static[0], singleUnitCmd].filter(Boolean).join(" && ");
+  if (!t0) {
+    t0 = [commands.l0Static[0], commands.l1l2Unit[0] || fallbackUnit].filter(Boolean).join(" && ");
+  }
 
   // T1：全量 L0 + 全量 L1/L2 + Smoke 构建
   const t1Parts = [
@@ -147,17 +136,17 @@ function formatAssetInventorySection(recon) {
   ].join("\n");
 }
 
-function renderCatalog(template, recon) {
-  const cmds = buildCommandSummaries(recon);
+function renderCatalog(template, recon, adapters = []) {
+  const cmds = buildCommandSummaries(recon, adapters);
   const scopeText = recon.stacks.join(" + ") || "应用全栈";
   const rendered = template
-    .replaceAll("{{TODO:项目名称}}", `\`${recon.projectName}\``)
-    .replaceAll("{{TODO:基线版本}}", `\`${recon.version}\``)
-    .replaceAll("{{TODO:日期}}", `\`${recon.date}\``)
-    .replaceAll("{{TODO:覆盖范围}}", scopeText)
-    .replaceAll("{{TODO:T0命令}}", `\`${cmds.t0}\``)
-    .replaceAll("{{TODO:T1命令}}", `\`${cmds.t1}\``)
-    .replaceAll("{{TODO:T2命令}}", `\`${cmds.t2}\``);
+    .replaceAll("{{TODO:项目名称}}", () => `\`${recon.projectName}\``)
+    .replaceAll("{{TODO:基线版本}}", () => `\`${recon.version}\``)
+    .replaceAll("{{TODO:日期}}", () => `\`${recon.date}\``)
+    .replaceAll("{{TODO:覆盖范围}}", () => scopeText)
+    .replaceAll("{{TODO:T0命令}}", () => `\`${cmds.t0}\``)
+    .replaceAll("{{TODO:T1命令}}", () => `\`${cmds.t1}\``)
+    .replaceAll("{{TODO:T2命令}}", () => `\`${cmds.t2}\``);
   return `${rendered.trimEnd()}\n${formatAssetInventorySection(recon)}`;
 }
 
@@ -168,17 +157,17 @@ function renderSignoff(template, recon) {
     : "当前仓库未检测到 GUI/桌面界面栈：非适用界面项（如微交互、IME、多屏 DPI、截图审图）请直接勾选 `[x] N/A` 并注明“非 GUI 项目”。";
 
   return template
-    .replaceAll("{{TODO:项目名称}}", `\`${recon.projectName}\``)
-    .replaceAll("{{TODO:版本号}}", `\`${versionLabel}\``)
-    .replaceAll("{{TODO:日期}}", `\`${recon.date}\``)
-    .replaceAll("{{TODO:Artifact或SHA}}", `\`${recon.version}\``)
-    .replaceAll("{{TODO:适用性提示}}", guiHint);
+    .replaceAll("{{TODO:项目名称}}", () => `\`${recon.projectName}\``)
+    .replaceAll("{{TODO:版本号}}", () => `\`${versionLabel}\``)
+    .replaceAll("{{TODO:日期}}", () => `\`${recon.date}\``)
+    .replaceAll("{{TODO:Artifact或SHA}}", () => `\`${recon.version}\``)
+    .replaceAll("{{TODO:适用性提示}}", () => guiHint);
 }
 
 function renderLedger(template, recon) {
   return template
-    .replaceAll("{{TODO:项目名称}}", `\`${recon.projectName}\``)
-    .replaceAll("{{TODO:分支或CommitSHA}}", `\`${recon.version}\``);
+    .replaceAll("{{TODO:项目名称}}", () => `\`${recon.projectName}\``)
+    .replaceAll("{{TODO:分支或CommitSHA}}", () => `\`${recon.version}\``);
 }
 
 function writeWithGuard(targetPath, content, force) {
@@ -192,7 +181,11 @@ function writeWithGuard(targetPath, content, force) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const recon = detectRepoAssets(args.repo, args.name);
+  const projectCfg = loadProjectConfig(args.config, args.repo);
+  const recon = detectRepoAssets(args.repo, {
+    customName: args.name,
+    adapters: projectCfg.adapters
+  });
   if (args.json) {
     console.log(JSON.stringify(recon, null, 2));
     return;
@@ -208,7 +201,7 @@ function main() {
   );
 
   const targets = [
-    ["TEST-CATALOG.md", renderCatalog(catalogTpl, recon)],
+    ["TEST-CATALOG.md", renderCatalog(catalogTpl, recon, projectCfg.adapters)],
     ["MANUAL-QA-SIGNOFF.md", renderSignoff(signoffTpl, recon)]
   ];
 
@@ -236,4 +229,9 @@ function main() {
   }
 }
 
-main();
+try {
+  main();
+} catch (err) {
+  console.error(`[scaffold-catalog] 错误: ${err?.message || err}`);
+  process.exit(1);
+}

@@ -67,7 +67,8 @@ test("createRaceBarrier 阻塞并发协程直到全员到齐才同时唤醒", as
     events.push("w2-after");
   })();
 
-  await new Promise((r) => setTimeout(r, 20));
+  // 经过完整事件循环迭代让出调度权，确认仍未满足人数前 2 个协程不会提前越过栅栏
+  await new Promise((r) => setImmediate(r));
   assert.deepEqual(events, ["w1-before", "w2-before"]);
 
   const p3 = (async () => {

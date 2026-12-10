@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
+import { classifyStacksAndHints } from "./lib/language-registry.mjs";
 import { detectRepoAssets, tryExecFile } from "./lib/repo-detect.mjs";
 import { quoteShellArg } from "./lib/test-selector.mjs";
 
@@ -63,75 +64,6 @@ function probeRuntimeAt(bin, probeArgs = ["--version"], cwd = process.cwd()) {
     .map((l) => l.trim())
     .find(Boolean);
   return firstLine ? { available: true, version: firstLine } : { available: false, version: null };
-}
-
-const TIER1_STACKS = new Set([
-  "Node.js",
-  "TypeScript",
-  "Frontend Web UI",
-  "Desktop UI",
-  "Playwright E2E",
-  "Cypress E2E",
-  "Vitest",
-  "Jest",
-  "Mocha",
-  "AVA",
-  "Bun Test",
-  "Deno Test",
-  "Python",
-  "Go",
-  "Rust (Cargo)"
-]);
-
-const INFRA_STACKS = new Set(["Docker"]);
-
-const TIER2_NATIVE_HINTS = {
-  "Java / Kotlin": "PITest (mvn pitest:mutationCoverage / ./gradlew pitest) + SpotBugs / ErrorProne",
-  "C# / .NET": "Stryker.NET (dotnet stryker) + Roslyn Analyzers",
-  PHP: "Infection (vendor/bin/infection) + PHPStan / Psalm",
-  Ruby: "Mutant + RuboCop",
-  Swift: "SwiftLint + swift test",
-  Dart: "dart analyze",
-  "Flutter / Dart": "flutter analyze",
-  "C / C++": "clang-tidy + AddressSanitizer / UBSan"
-};
-
-function classifyStackTier(stack) {
-  if (INFRA_STACKS.has(stack)) return "infra";
-  return TIER1_STACKS.has(stack) ? "tier1" : "tier2";
-}
-
-function buildTierInfo(stacks, adapters = []) {
-  const tier1 = [];
-  const tier2 = [];
-  const infra = [];
-  const tier2NativeHints = [];
-  for (const s of stacks) {
-    const tier = classifyStackTier(s);
-    if (tier === "tier1") {
-      tier1.push(s);
-    } else if (tier === "infra") {
-      infra.push(s);
-    } else {
-      tier2.push(s);
-      if (TIER2_NATIVE_HINTS[s]) {
-        tier2NativeHints.push({ stack: s, tool: TIER2_NATIVE_HINTS[s] });
-      }
-    }
-  }
-  const adaptersWithoutTools = adapters.filter(
-    (a) => a && a.name && !a.staticCommand && !a.mutationCommand && !TIER2_NATIVE_HINTS[a.name]
-  );
-  if (adaptersWithoutTools.length > 0) {
-    tier2NativeHints.push({
-      stack: adaptersWithoutTools.map((a) => a.name).join(", "),
-      tool: "可在 test-catalog.config.json 配置 staticCommand / mutationCommand 接入项目原生工具"
-    });
-  }
-  return {
-    supportTiers: { tier1, tier2, infra },
-    tier2NativeHints
-  };
 }
 
 function buildSuggestions(recon, adapters = []) {
@@ -199,7 +131,7 @@ function main() {
   }
 
   const recommendations = buildSuggestions(recon, projectCfg.adapters);
-  const { supportTiers, tier2NativeHints } = buildTierInfo(recon.stacks, projectCfg.adapters);
+  const { supportTiers, tier2NativeHints } = classifyStacksAndHints(recon.stacks, projectCfg.adapters);
 
   const report = {
     repo: recon.repoDir,

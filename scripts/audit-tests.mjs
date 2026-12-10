@@ -7,7 +7,7 @@
 import path from "node:path";
 import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
-import { detectRepoAssets } from "./lib/repo-detect.mjs";
+import { detectRepoAssets, getCachedRepoFiles } from "./lib/repo-detect.mjs";
 import { auditTestFiles } from "./lib/test-auditor.mjs";
 import { expandTargetPaths, selectTestsForRepo } from "./lib/test-selector.mjs";
 
@@ -69,8 +69,9 @@ function main() {
   const allRepoTestSet = new Set(allRepoTests);
 
   let targetTestFiles = allRepoTests;
+  const precomputedFiles = getCachedRepoFiles(recon);
   if (args.target) {
-    const explicit = expandTargetPaths(args.repo, args.target);
+    const explicit = expandTargetPaths(args.repo, args.target, precomputedFiles);
     const lowerSet =
       process.platform === "win32" ? new Set(allRepoTests.map((t) => t.toLowerCase())) : null;
     const isKnownTest = (f) =>
@@ -84,6 +85,9 @@ function main() {
         tier: "T0",
         changed: nonTests.join(","),
         configPath: args.config,
+        projectConfig: projectCfg,
+        recon,
+        precomputedFiles,
         directOnly: true
       });
       for (const item of [...selectedT0.selectedUnitTests, ...selectedT0.selectedE2eSpecs]) {
@@ -96,7 +100,10 @@ function main() {
       tier: "T0",
       base: args.base,
       changed: args.changed,
-      configPath: args.config
+      configPath: args.config,
+      projectConfig: projectCfg,
+      recon,
+      precomputedFiles
     });
     targetTestFiles = [...selected.selectedUnitTests, ...selected.selectedE2eSpecs].map((x) => x.file);
   }

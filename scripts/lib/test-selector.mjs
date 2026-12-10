@@ -11,9 +11,17 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { analyzeSourceLexemes, detectLanguageFamily, LEX_KIND } from "./code-lexer.mjs";
+import { analyzeSourceLexemes, LEX_KIND } from "./code-lexer.mjs";
 import { loadProjectConfig } from "./config-loader.mjs";
-import { detectRepoAssets, enumerateRepoFiles, quoteShellArg, tryExecFile } from "./repo-detect.mjs";
+import { detectLanguageFamily, matchesAdapterRule } from "./language-registry.mjs";
+import {
+  detectRepoAssets,
+  enumerateRepoFiles,
+  getCachedRepoFiles,
+  quoteShellArg,
+  tryExecFile
+} from "./repo-detect.mjs";
+import { buildLineStarts } from "./text-lines.mjs";
 
 export { quoteShellArg };
 
@@ -82,7 +90,7 @@ function toPosixRelative(repoDir, inputPath) {
  * @param {string} targetCsv 逗号分隔的文件或目录列表
  * @returns {string[]} 归一化的目标文件路径列表
  */
-export function expandTargetPaths(repoDir, targetCsv) {
+export function expandTargetPaths(repoDir, targetCsv, precomputedFiles = null) {
   if (!targetCsv) return [];
   const absRepo = path.resolve(repoDir);
   const rawItems = targetCsv
@@ -91,7 +99,9 @@ export function expandTargetPaths(repoDir, targetCsv) {
     .filter(Boolean);
 
   const resolved = new Set();
-  const repoFiles = enumerateRepoFiles(absRepo).files;
+  const repoFiles = Array.isArray(precomputedFiles)
+    ? precomputedFiles
+    : enumerateRepoFiles(absRepo).files;
   const canonicalLookup = new Map();
   for (const f of repoFiles) {
     const key = process.platform === "win32" ? f.toLowerCase() : f;
@@ -133,9 +143,15 @@ export function expandTargetPaths(repoDir, targetCsv) {
  * @param {string | null} targetCsv 显式目标功能文件/目录列表
  * @returns {string[]} 排序去重后的目标路径列表
  */
-export function collectChangedFiles(repoDir, baseRef = "HEAD", changedCsv = null, targetCsv = null) {
+export function collectChangedFiles(
+  repoDir,
+  baseRef = "HEAD",
+  changedCsv = null,
+  targetCsv = null,
+  precomputedFiles = null
+) {
   if (targetCsv) {
-    return expandTargetPaths(repoDir, targetCsv);
+    return expandTargetPaths(repoDir, targetCsv, precomputedFiles);
   }
   if (changedCsv) {
     const items = changedCsv
@@ -144,7 +160,10 @@ export function collectChangedFiles(repoDir, baseRef = "HEAD", changedCsv = null
       .filter(Boolean);
     if (process.platform === "win32" && items.length > 0) {
       const canonical = new Map();
-      for (const f of enumerateRepoFiles(path.resolve(repoDir)).files) {
+      const repoFiles = Array.isArray(precomputedFiles)
+        ? precomputedFiles
+        : enumerateRepoFiles(path.resolve(repoDir)).files;
+      for (const f of repoFiles) {
         canonical.set(f.toLowerCase(), f);
       }
       return [...new Set(items.map((x) => canonical.get(x.toLowerCase()) || x))].sort();
@@ -239,10 +258,7 @@ export function inspectTestFile(repoDir, relFile) {
   const { masked, kinds } = analyzeSourceLexemes(content, language, { filePath: relFile });
   const rawLines = content.split(/\r?\n/);
   const maskedLines = masked.split(/\r?\n/);
-  const lineStarts = [0];
-  for (let i = 0; i < content.length; i += 1) {
-    if (content[i] === "\n") lineStarts.push(i + 1);
-  }
+  const lineStarts = buildLineStarts(content);
 
   for (let i = 0; i < rawLines.length; i += 1) {
     const line = rawLines[i];
@@ -396,15 +412,7 @@ function resolveRunnerPrefix(pm) {
 }
 
 function matchesAdapter(adapter, relFile) {
-  const hasPattern = Boolean(adapter.testPattern);
-  const hasExts = Array.isArray(adapter.extensions) && adapter.extensions.length > 0;
-  const patternOk = hasPattern ? new RegExp(adapter.testPattern, "i").test(relFile) : false;
-  const lower = relFile.toLowerCase();
-  const extOk = hasExts ? adapter.extensions.some((ext) => lower.endsWith(ext)) : false;
-  if (hasPattern && hasExts) return patternOk && extOk;
-  if (hasPattern) return patternOk;
-  if (hasExts) return extOk;
-  return false;
+  return matchesAdapterRule(adapter, null, relFile, false);
 }
 
 function renderAdapterCommand(template, files) {
@@ -545,7 +553,7 @@ export function buildSuggestedCommands(recon, tier, selectedUnit, selectedE2e, a
       }
 
       if (goUnitFiles.length > 0) {
-        const allFiles = enumerateRepoFiles(recon.repoDir).files;
+        const allFiles = getCachedRepoFiles(recon) || enumerateRepoFiles(recon.repoDir).files;
         const goModDirs = allFiles
           .filter((f) => path.posix.basename(f) === "go.mod")
           .map((f) => path.posix.dirname(f))
@@ -824,13 +832,15 @@ export function selectTestsForRepo(repoDir, options = {}) {
   const tier = String(options.tier || "T0").toUpperCase();
   const maxT0E2e = options.maxT0E2e ?? 3;
   const directOnly = options.directOnly ?? Boolean(options.target);
-  const projectCfg = loadProjectConfig(options.configPath || null, absRepo);
-  const recon = detectRepoAssets(absRepo, { adapters: projectCfg.adapters });
+  const projectCfg = options.projectConfig || loadProjectConfig(options.configPath || null, absRepo);
+  const recon = options.recon || detectRepoAssets(absRepo, { adapters: projectCfg.adapters });
+  const precomputedFiles = options.precomputedFiles || getCachedRepoFiles(recon);
   const changedFiles = collectChangedFiles(
     absRepo,
     options.base || "HEAD",
     options.changed || null,
-    options.target || null
+    options.target || null,
+    precomputedFiles
   );
   const changedStems = new Set(
     changedFiles.map(normalizeStem).filter((s) => Boolean(s) && !GENERIC_STEMS.has(s))

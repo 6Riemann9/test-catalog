@@ -7,27 +7,21 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
+import { CODE_FILE_EXT_RE } from "./lib/language-registry.mjs";
+import { stripFencedCodeBlocks } from "./lib/markdown-table.mjs";
 import { discoverMutants } from "./lib/mutation-engine.mjs";
-import { detectRepoAssets, tryExecFile } from "./lib/repo-detect.mjs";
+import { detectRepoAssets, getCachedRepoFiles, tryExecFile } from "./lib/repo-detect.mjs";
 import { auditTestFiles } from "./lib/test-auditor.mjs";
 import { selectTestsForRepo } from "./lib/test-selector.mjs";
+import { chooseCodeFence, isCliEntry, sliceUtf8Safe, stripBom } from "./lib/text-lines.mjs";
 
 const PURE_NONE_RE = /^\s*[:：\-]?\s*(?:无|none|0|暂无|无发现|未发现)[。.]?\s*$/i;
 const EXPLICIT_CLOSED_PREFIX_RE =
   /^\s*(?:\*\*|\[)*\s*(?:FIXED|CLOSED|RESOLVED|WAIVED|已修复|已关闭|已豁免)(?:\*\*|\])*(?:\s|$|[:：\-|])/i;
 const EXPLICIT_CLOSED_TABLE_TAIL_RE =
   /\|\s*(?:[`*]+)?(?:FIXED|CLOSED|RESOLVED|WAIVED|已修复|已关闭|已豁免)(?:[`*]+)?\s*\|?\s*$/i;
-
-function chooseCodeFence(text) {
-  let maxLen = 2;
-  for (const m of String(text || "").matchAll(/`{3,}/g)) {
-    if (m[0].length > maxLen) maxLen = m[0].length;
-  }
-  return "`".repeat(maxLen + 1);
-}
 
 function parseArgs(argv) {
   const args = {
@@ -112,25 +106,6 @@ function parseArgs(argv) {
   return args;
 }
 
-function sliceUtf8Safe(buf, maxBytes) {
-  if (buf.length <= maxBytes) return buf.toString("utf8");
-  let end = maxBytes;
-  // 回溯到最后一个完整 UTF-8 字符边界（避免把中文等多字节字符从中间劈成 \uFFFD）
-  const scanStart = Math.max(0, end - 4);
-  for (let i = end - 1; i >= scanStart; i -= 1) {
-    const b = buf[i];
-    if (b < 0x80) break;
-    if (b >= 0xc0) {
-      const needLen = (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : 4;
-      if (end - i < needLen) {
-        end = i;
-      }
-      break;
-    }
-  }
-  return buf.subarray(0, end).toString("utf8");
-}
-
 function formatNumberedSource(absPath, maxBytes) {
   if (!fs.existsSync(absPath)) {
     return { content: "[FILE NOT FOUND ON DISK]", truncated: false, totalBytes: 0 };
@@ -170,6 +145,9 @@ export function generateBlindAuditPacket(options) {
     changed: options.changed || null,
     target: options.target || null,
     configPath: options.configPath || null,
+    projectConfig: projectCfg,
+    recon,
+    precomputedFiles: getCachedRepoFiles(recon),
     directOnly: Boolean(options.target)
   });
 
@@ -201,14 +179,13 @@ export function generateBlindAuditPacket(options) {
   });
 
   // 仅针对可执行源码文件（含自定义适配器语言扩展名）收集候选微变异点作为盲审切入线索（跳过 .md/.json/.yml 等非代码文档）
-  const CODE_HINT_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|java|kt|cs|php|rb|c|cc|cpp|cxx|swift|dart)$/i;
   const customExts = new Set(
     (projectCfg.adapters || []).flatMap((a) => (Array.isArray(a.extensions) ? a.extensions : []))
   );
   const mutationHints = [];
   for (const sf of sourceFiles) {
     const extLower = path.posix.extname(sf).toLowerCase();
-    if (!CODE_HINT_EXT_RE.test(sf) && !customExts.has(extLower)) continue;
+    if (!CODE_FILE_EXT_RE.test(sf) && !customExts.has(extLower)) continue;
     const absSf = path.join(absRepo, sf);
     if (!fs.existsSync(absSf)) continue;
     const text = fs.readFileSync(absSf, "utf8");
@@ -355,38 +332,6 @@ export function generateBlindAuditPacket(options) {
   };
 }
 
-function stripFencedCodeBlocks(mdText) {
-  const lines = String(mdText || "").split(/\r?\n/);
-  const kept = [];
-  let fence = null;
-  for (const line of lines) {
-    const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-    if (m) {
-      const marker = m[1];
-      const ch = marker[0];
-      const len = marker.length;
-      const tail = m[2] || "";
-      if (!fence) {
-        // 同行自闭合（如 ```inline_fence```）属于行内代码 span，绝不开启多行围栏状态吞掉后续缺陷
-        if ((ch === "`" && tail.includes("`")) || (ch === "~" && tail.includes("~".repeat(len)))) {
-          kept.push(line);
-          continue;
-        }
-        fence = { ch, len };
-        kept.push("");
-        continue;
-      }
-      if (fence.ch === ch && len >= fence.len && /^\s*$/.test(tail)) {
-        fence = null;
-        kept.push("");
-        continue;
-      }
-    }
-    kept.push(fence ? "" : line);
-  }
-  return kept;
-}
-
 /**
  * 严格校验独立盲审报告（剥离 BOM、严格围栏配对、防加粗 **[P0]** 与正文关闭词绕过）
  */
@@ -400,7 +345,7 @@ export function verifyBlindAuditReport(reportPath, options = {}) {
   const failOnP0 = options.failOnP0 ?? true;
   const failOnP1 = options.failOnP1 ?? false;
 
-  const rawText = fs.readFileSync(absReport, "utf8").replace(/^\uFEFF/, "");
+  const rawText = stripBom(fs.readFileSync(absReport, "utf8"));
   const lines = stripFencedCodeBlocks(rawText);
   const cleanText = lines.join("\n");
 
@@ -627,20 +572,7 @@ function main() {
   }
 }
 
-function checkIsCliEntry() {
-  if (!process.argv[1]) return false;
-  try {
-    const argvReal = fs.realpathSync(path.resolve(process.argv[1]));
-    const selfReal = fs.realpathSync(fileURLToPath(import.meta.url));
-    return process.platform === "win32"
-      ? argvReal.toLowerCase() === selfReal.toLowerCase()
-      : argvReal === selfReal;
-  } catch {
-    return false;
-  }
-}
-
-if (checkIsCliEntry()) {
+if (isCliEntry(import.meta.url)) {
   try {
     main();
   } catch (err) {

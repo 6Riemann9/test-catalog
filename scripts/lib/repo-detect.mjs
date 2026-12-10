@@ -10,7 +10,10 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { matchesAdapterRule } from "./language-registry.mjs";
 import { readJsonStrippingBom } from "./scoring.mjs";
+
+const REPO_FILES_SYM = Symbol.for("testCatalog.repoFiles");
 
 const FALLBACK_IGNORED_DIRS = new Set([
   ".git",
@@ -172,11 +175,27 @@ export function enumerateRepoFiles(repoDir, maxFallbackFiles = 20000) {
           stdio: ["ignore", "pipe", "ignore"]
         }
       );
+      const deletedBuf = execFileSync(
+        "git",
+        ["-c", "core.quotepath=false", "ls-files", "--deleted", "-z"],
+        {
+          cwd: repoDir,
+          maxBuffer: 16 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "ignore"]
+        }
+      );
+      const deletedSet = new Set(
+        deletedBuf
+          .toString("utf8")
+          .split("\0")
+          .filter(Boolean)
+          .map((rel) => rel.replace(/\\/g, "/"))
+      );
       const files = rawBuf
         .toString("utf8")
         .split("\0")
-        .filter((rel) => Boolean(rel) && fs.existsSync(path.join(repoDir, rel)))
         .map((rel) => rel.replace(/\\/g, "/"))
+        .filter((rel) => Boolean(rel) && !deletedSet.has(rel))
         .sort();
       return { files, mode: "git" };
     } catch {
@@ -223,21 +242,25 @@ function extractPlaywrightTestDirs(repoDir, files) {
   return [...new Set(dirs)];
 }
 
-function matchesAdapterRule(adapter, re, rel) {
-  const lower = rel.toLowerCase();
-  const hasExts = Array.isArray(adapter.extensions) && adapter.extensions.length > 0;
-  const extOk = hasExts ? adapter.extensions.some((ext) => lower.endsWith(ext)) : false;
-  const patOk = re ? re.test(rel) : false;
-  if (re && hasExts) return patOk && extOk;
-  if (re) return patOk;
-  if (hasExts) {
-    return (
-      extOk &&
-      (/(?:^|\/)(?:tests?|specs?|e2e|integration)\//i.test(rel) ||
-        /(?:[._-](?:test|spec)|(?:Tests?|Spec))\.[^/]+$/i.test(rel))
-    );
+function hasRustInlineCfgTest(absPath) {
+  const headSize = 256 * 1024;
+  const head = readFileHeadSafe(absPath, headSize);
+  if (/#\[\s*cfg\s*\(\s*test\s*\)\]/i.test(head)) return true;
+  try {
+    const stat = fs.statSync(absPath);
+    if (stat.size <= headSize) return false;
+    const tailLen = Math.min(64 * 1024, stat.size - headSize);
+    const fd = fs.openSync(absPath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(tailLen);
+      const bytesRead = fs.readSync(fd, buf, 0, tailLen, stat.size - tailLen);
+      return /#\[\s*cfg\s*\(\s*test\s*\)\]/i.test(buf.subarray(0, bytesRead).toString("utf8"));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
   }
-  return false;
 }
 
 /**
@@ -263,13 +286,13 @@ export function classifyTestFiles(repoDir, files, adapters = []) {
     // Rust src/**/*.rs 中的内联 #[cfg(test)] 模块同样视为单元/模块测试资产
     const isRsInlineTest =
       /(?:^|\/)src\/.+\.rs$/i.test(rel) &&
-      /#\[\s*cfg\s*\(\s*test\s*\)\]/i.test(readTextSafe(path.join(repoDir, rel), 256 * 1024));
+      hasRustInlineCfgTest(path.join(repoDir, rel));
 
     // 1. 明确处于 E2E 测试命名且在 E2E 目录或带 .e2e./.cy. 标记
     const isJsTestName = JS_TEST_NAME_RE.test(base);
     const isPyE2eName = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_e2e\.py)$/i.test(rel);
     const matchedAdapters = compiledAdapters
-      .filter(({ adapter, re }) => matchesAdapterRule(adapter, re, rel))
+      .filter(({ adapter, re }) => matchesAdapterRule(adapter, re, rel, true))
       .map(({ adapter }) => adapter);
     const matchesAdapter = matchedAdapters.length > 0;
     const isAdapterE2eOnly = matchedAdapters.some((a) => Boolean(a.e2eCommand) && !a.unitCommand);
@@ -337,11 +360,7 @@ export function classifyTestFiles(repoDir, files, adapters = []) {
 }
 
 function readTextSafe(filePath, maxBytes = 65536) {
-  try {
-    return fs.readFileSync(filePath, "utf8").slice(0, maxBytes);
-  } catch {
-    return "";
-  }
+  return readFileHeadSafe(filePath, maxBytes);
 }
 
 /**
@@ -537,24 +556,37 @@ function detectQualityTools(absRepo, files, pkgFiles, cargoFiles, pyMarkers, goM
   return { mutationEngines, propertyTesting, staticAnalyzers };
 }
 
+export function getCachedRepoFiles(recon) {
+  return recon && Array.isArray(recon[REPO_FILES_SYM]) ? recon[REPO_FILES_SYM] : null;
+}
+
 /**
  * 全量盘点目标仓库技术栈、可用门禁命令、质量工具、CI 工作流与存量测试资产
  */
 export function detectRepoAssets(repoDir, customNameOrOptions = null) {
   let customName = null;
   let adapters = [];
+  let precomputedFiles = null;
+  let precomputedMode = null;
   if (typeof customNameOrOptions === "string") {
     customName = customNameOrOptions;
   } else if (customNameOrOptions && typeof customNameOrOptions === "object") {
     customName = customNameOrOptions.customName || null;
     adapters = Array.isArray(customNameOrOptions.adapters) ? customNameOrOptions.adapters : [];
+    if (Array.isArray(customNameOrOptions.precomputedFiles)) {
+      precomputedFiles = customNameOrOptions.precomputedFiles;
+      precomputedMode = customNameOrOptions.fileEnumerationMode || "precomputed";
+    }
   }
   const absRepo = path.resolve(repoDir);
   if (!fs.existsSync(absRepo) || !fs.statSync(absRepo).isDirectory()) {
     throw new Error(`Target repo directory does not exist or is not a directory: ${absRepo}`);
   }
 
-  const { files, mode: fileEnumerationMode } = enumerateRepoFiles(absRepo);
+  const enumResult = precomputedFiles
+    ? { files: precomputedFiles, mode: precomputedMode }
+    : enumerateRepoFiles(absRepo);
+  const { files, mode: fileEnumerationMode } = enumResult;
   const pkgFiles = files.filter((f) => path.posix.basename(f) === "package.json");
   const cargoFiles = files.filter((f) => path.posix.basename(f) === "Cargo.toml");
   const pyMarkers = files.filter((f) =>
@@ -920,11 +952,11 @@ export function detectRepoAssets(repoDir, customNameOrOptions = null) {
     const stCmd = renderCustom(adapter.staticCommand, staticScripts);
     if (stCmd) commands.l0Static.push(stCmd);
 
-    const matchedUnits = unitTests.filter((f) => matchesAdapterRule(adapter, compiled.re, f));
+    const matchedUnits = unitTests.filter((f) => matchesAdapterRule(adapter, compiled.re, f, true));
     const uCmd = renderCustom(adapter.unitCommand, matchedUnits);
     if (uCmd) commands.l1l2Unit.push(uCmd);
 
-    const matchedE2e = e2eSpecs.filter((f) => matchesAdapterRule(adapter, compiled.re, f));
+    const matchedE2e = e2eSpecs.filter((f) => matchesAdapterRule(adapter, compiled.re, f, true));
     const eCmd = renderCustom(adapter.e2eCommand, matchedE2e);
     if (eCmd) commands.l3E2e.push(eCmd);
   }
@@ -946,7 +978,7 @@ export function detectRepoAssets(repoDir, customNameOrOptions = null) {
     stacks.has("Cypress E2E") ||
     stacks.has("Flutter / Dart");
 
-  return {
+  const result = {
     projectName,
     repoDir: absRepo.replace(/\\/g, "/"),
     packageManager,
@@ -986,4 +1018,10 @@ export function detectRepoAssets(repoDir, customNameOrOptions = null) {
       e2eSpecs
     }
   };
+  Object.defineProperty(result, REPO_FILES_SYM, {
+    value: files,
+    enumerable: false,
+    configurable: true
+  });
+  return result;
 }

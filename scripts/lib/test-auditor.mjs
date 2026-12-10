@@ -10,25 +10,20 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   analyzeSourceLexemes,
-  detectLanguageFamily,
   extractTestBlocks,
   findMatchingDelimiter,
   LEX_KIND,
   maskCommentsAndStrings,
   splitTopLevelArgs
 } from "./code-lexer.mjs";
+import {
+  detectLanguageFamily,
+  getLanguageSupportTier,
+  TIER1_AUDIT_LANGUAGES
+} from "./language-registry.mjs";
+import { buildLineStarts, offsetToLine } from "./text-lines.mjs";
 
-/** Tier 1 深度支持语言：全量 FG01–FG07 强阻断 + 增量微变异 */
-export const TIER1_AUDIT_LANGUAGES = new Set(["js", "ts", "python", "go", "rust"]);
-
-/**
- * 返回语言对应的静态审计支持级别（"tier1" 强门禁 | "tier2" 启发式）
- * @param {string} language 词法分析器识别出的语言标识
- * @returns {"tier1" | "tier2"} 支持级别
- */
-export function getLanguageSupportTier(language) {
-  return TIER1_AUDIT_LANGUAGES.has(language) ? "tier1" : "tier2";
-}
+export { getLanguageSupportTier, TIER1_AUDIT_LANGUAGES };
 
 const WEAK_EXPECT_MATCHER_RE =
   /^(?:\.(?:toBeDefined|toBeTruthy|toBeFalsy|not\.toBeNull|not\.toBeUndefined|to\.exist|to\.be\.ok|to\.not\.be\.null|to\.not\.be\.undefined)|->(?:toBeDefined|toBeTruthy|toBeFalsy|not->toBeNull|not->toBeUndefined))(?:\s*\(\s*\))?/;
@@ -430,10 +425,7 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
   const tier2Mode = options.tier2Mode === "strict" ? "strict" : "warn";
   const { masked, kinds } = analyzeSourceLexemes(source, language, { filePath: relFile });
   const rawLines = source.split(/\r?\n/);
-  const lineStarts = [0];
-  for (let i = 0; i < source.length; i += 1) {
-    if (source[i] === "\n") lineStarts.push(i + 1);
-  }
+  const lineStarts = buildLineStarts(source);
   const directives = parseIgnoreDirectives(rawLines, lineStarts, kinds);
   const globalIgnores = new Set((options.ignoreRules || []).map((r) => String(r).toUpperCase()));
   const strict = Boolean(options.strict);
@@ -443,20 +435,7 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
   const blocks = extractTestBlocks(source, masked, language, { kinds });
 
   // 计算按文件顶层 + 各 describe / test.describe 区间精确作用域化的 FakeTimers，绝不跨兄弟套件污染
-  const offsetToLineNo = (off) => {
-    let lo = 0;
-    let hi = lineStarts.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (lineStarts[mid] <= off) {
-        if (mid === lineStarts.length - 1 || lineStarts[mid + 1] > off) return mid + 1;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    return 1;
-  };
+  const offsetToLineNo = (off) => offsetToLine(lineStarts, off);
   const eraseRange = (buf, sOff, eOff) => {
     for (let k = sOff; k <= eOff && k < buf.length; k += 1) {
       if (buf[k] !== "\n") buf[k] = " ";

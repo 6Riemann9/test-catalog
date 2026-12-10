@@ -17,9 +17,11 @@ import {
   hasPlaceholder,
   isSeparatorRow,
   splitTableRow,
-  stripBackticks
+  stripBackticks,
+  updateFenceState
 } from "./lib/markdown-table.mjs";
 import { computeHealthScore, EVIDENCE_TAGS, loadScoringConfig } from "./lib/scoring.mjs";
+import { stripBom } from "./lib/text-lines.mjs";
 
 const CLOSED_STATUS_RE = /^(?:已修复|已关闭|已豁免|FIXED|CLOSED|RESOLVED|WAIVED)$/i;
 const NOT_EXECUTED_RESULT_RE = /^(?:N\/A|TBD|SKIPPED|PENDING|未执行|未跑|跳过|待定|[-—]+)$/i;
@@ -106,30 +108,6 @@ function parseArgs(argv) {
   return args;
 }
 
-/**
- * 追踪 Markdown 围栏代码块状态（``` 或 ~~~）
- * @param {string} line 当前行
- * @param {{ char: string, len: number } | null} fenceState 当前围栏状态
- */
-function updateFenceState(line, fenceState) {
-  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-  if (!m) return { insideFence: Boolean(fenceState), nextState: fenceState, isFenceLine: false };
-  const marker = m[1];
-  const ch = marker[0];
-  const len = marker.length;
-  const tail = m[2] || "";
-  if (!fenceState) {
-    if ((ch === "`" && tail.includes("`")) || (ch === "~" && tail.includes("~".repeat(len)))) {
-      return { insideFence: false, nextState: null, isFenceLine: false };
-    }
-    return { insideFence: true, nextState: { char: ch, len }, isFenceLine: true };
-  }
-  if (fenceState.char === ch && len >= fenceState.len && /^\s*$/.test(tail)) {
-    return { insideFence: true, nextState: null, isFenceLine: true };
-  }
-  return { insideFence: true, nextState: fenceState, isFenceLine: false };
-}
-
 function isPathWithin(baseDir, targetPath) {
   const rel = path.relative(baseDir, targetPath);
   return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -164,7 +142,7 @@ function validateCatalogFile(catalogPath, repoRoot, strict, release) {
     };
   }
 
-  const lines = fs.readFileSync(catalogPath, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = stripBom(fs.readFileSync(catalogPath, "utf8")).split(/\r?\n/);
   const seenIds = new Map();
   const stats = {
     totalCases: 0,
@@ -345,7 +323,7 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
     };
   }
 
-  const lines = fs.readFileSync(ledgerPath, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = stripBom(fs.readFileSync(ledgerPath, "utf8")).split(/\r?\n/);
   const items = [];
   const seenDefectIds = new Map();
 
@@ -637,7 +615,7 @@ function validateSignoffFile(signoffPath, release) {
     };
   }
 
-  const content = fs.readFileSync(signoffPath, "utf8").replace(/^\uFEFF/, "");
+  const content = stripBom(fs.readFileSync(signoffPath, "utf8"));
   const lines = content.split(/\r?\n/);
 
   let passed = 0;

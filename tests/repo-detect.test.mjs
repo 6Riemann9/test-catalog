@@ -152,3 +152,38 @@ test("detectRepoAssets 排除阻塞/改码脚本，识别 tsconfig/Svelte/子目
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("enumerateRepoFiles 精确排除已删除未暂存的 Git tracked 文件，且大 Rust 文件尾部 #[cfg(test)] 不漏检", () => {
+  const tmp = makeTmpRepo("tc-repo-del-");
+  try {
+    execFileSync("git", ["init"], { cwd: tmp, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "ci@example.com"], { cwd: tmp, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "CI"], { cwd: tmp, stdio: "ignore" });
+
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "keep.ts"), "export const ok = 1;\n");
+    fs.writeFileSync(path.join(tmp, "src", "deleted.test.ts"), 'test("gone", () => {});\n');
+    const filler = "// filler line for rust file size > 256kb\n".repeat(7500);
+    fs.writeFileSync(
+      path.join(tmp, "src", "big_mod.rs"),
+      `${filler}\n#[cfg(test)]\nmod tests {\n  #[test]\n  fn tail_works() { assert_eq!(1, 1); }\n}\n`
+    );
+
+    execFileSync("git", ["add", "."], { cwd: tmp, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tmp, stdio: "ignore" });
+
+    // 仅从工作区删除，不执行 git rm
+    fs.rmSync(path.join(tmp, "src", "deleted.test.ts"));
+
+    const res = enumerateRepoFiles(tmp);
+    assert.equal(res.mode, "git");
+    assert.equal(res.files.includes("src/keep.ts"), true);
+    assert.equal(res.files.includes("src/deleted.test.ts"), false);
+
+    const recon = detectRepoAssets(tmp);
+    assert.equal(recon.assets.unitTests.includes("src/deleted.test.ts"), false);
+    assert.equal(recon.assets.unitTests.includes("src/big_mod.rs"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

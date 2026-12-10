@@ -12,10 +12,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectLanguageFamily, maskCommentsAndStrings } from "./code-lexer.mjs";
+import { maskCommentsAndStrings } from "./code-lexer.mjs";
 import { loadProjectConfig } from "./config-loader.mjs";
+import { detectLanguageFamily, inferFallbackNativeMutationTool } from "./language-registry.mjs";
 import { detectRepoAssets, tryExecFile } from "./repo-detect.mjs";
 import { globMatch } from "./test-auditor.mjs";
+import { buildLineStarts, offsetToLine } from "./text-lines.mjs";
 
 const SKIP_LINE_RE =
   /^\s*(?:import\b|export\s+(?:declare\s+)?(?:type|interface)\b|declare\s+(?:type|interface)\b|type\s+[A-Za-z0-9_]+(?:\s*<[^>]*>)?\s*=|interface\s+[A-Za-z0-9_]+|package\s+|use\s+|from\s+[^\s]+\s+import\b|#include\b|using\s+)/;
@@ -29,25 +31,6 @@ const CASE_SENSITIVE_COMPILE_ERROR_RE =
 
 function isCompileErrorOutput(text) {
   return COMPILE_ERROR_RE.test(text) || CASE_SENSITIVE_COMPILE_ERROR_RE.test(text);
-}
-
-function inferFallbackNativeMutationTool(recon) {
-  const stacks = recon.stacks || [];
-  if (stacks.includes("Python")) return "mutmut run";
-  if (stacks.includes("Rust (Cargo)")) return "cargo mutants";
-  if (stacks.includes("Go")) return "gremlins unleash";
-  if (stacks.includes("Java / Kotlin")) {
-    const hasGradle =
-      fs.existsSync(path.join(recon.repoDir, "build.gradle")) ||
-      fs.existsSync(path.join(recon.repoDir, "build.gradle.kts"));
-    return hasGradle ? "./gradlew pitest" : "mvn pitest:mutationCoverage";
-  }
-  if (stacks.includes("C# / .NET")) return "dotnet stryker";
-  if (stacks.includes("PHP")) {
-    return process.platform === "win32" ? "vendor\\bin\\infection.bat" : "vendor/bin/infection";
-  }
-  if (stacks.includes("Ruby")) return "bundle exec mutant";
-  return "npx stryker run";
 }
 
 const ATOMICS_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -146,29 +129,6 @@ export function extractGitDiffChangedLines(repoDir, relTarget, baseRef = "HEAD")
     }
   }
   return ranges;
-}
-
-function buildLineStarts(text) {
-  const starts = [0];
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "\n") starts.push(i + 1);
-  }
-  return starts;
-}
-
-function offsetToLine(lineStarts, offset) {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lineStarts[mid] <= offset) {
-      if (mid === lineStarts.length - 1 || lineStarts[mid + 1] > offset) return mid + 1;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return 1;
 }
 
 function isLineInRanges(lineNo, ranges) {

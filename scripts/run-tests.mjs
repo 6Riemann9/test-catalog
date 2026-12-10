@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const scriptTests = [
+  "tests/shared-lib.test.mjs",
   "tests/markdown-table.test.mjs",
   "tests/repo-detect.test.mjs",
   "tests/scaffold-catalog.test.mjs",

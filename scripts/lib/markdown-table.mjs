@@ -219,3 +219,45 @@ export function extractPathTokens(text) {
 
   return [...found];
 }
+
+/**
+ * 追踪 Markdown 围栏代码块状态（``` 或 ~~~，不把行内自闭合反引号误判为多行围栏）
+ * @param {string} line 当前行
+ * @param {{ char: string, len: number } | null} fenceState 当前围栏状态
+ * @returns {{ insideFence: boolean, nextState: { char: string, len: number } | null, isFenceLine: boolean }}
+ */
+export function updateFenceState(line, fenceState) {
+  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return { insideFence: Boolean(fenceState), nextState: fenceState, isFenceLine: false };
+  const marker = m[1];
+  const ch = marker[0];
+  const len = marker.length;
+  const tail = m[2] || "";
+  if (!fenceState) {
+    if ((ch === "`" && tail.includes("`")) || (ch === "~" && tail.includes("~".repeat(len)))) {
+      return { insideFence: false, nextState: null, isFenceLine: false };
+    }
+    return { insideFence: true, nextState: { char: ch, len }, isFenceLine: true };
+  }
+  if (fenceState.char === ch && len >= fenceState.len && /^\s*$/.test(tail)) {
+    return { insideFence: true, nextState: null, isFenceLine: true };
+  }
+  return { insideFence: true, nextState: fenceState, isFenceLine: false };
+}
+
+/**
+ * 剥除 Markdown 围栏代码块内容，保持原始行号一一对齐（围栏内外行均保留空行占位）
+ * @param {string} mdText Markdown 原文
+ * @returns {string[]} 与原文等长行数的文本行数组
+ */
+export function stripFencedCodeBlocks(mdText) {
+  const lines = String(mdText || "").split(/\r?\n/);
+  const kept = [];
+  let fenceState = null;
+  for (const line of lines) {
+    const fence = updateFenceState(line, fenceState);
+    fenceState = fence.nextState;
+    kept.push(fence.insideFence || fence.isFenceLine ? "" : line);
+  }
+  return kept;
+}

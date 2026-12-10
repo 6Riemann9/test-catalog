@@ -8,6 +8,11 @@
  * - 支持 JS/TS/Playwright `describe.skip` / `xdescribe` 套件级跳过、`node:test` `{ skip: true }` / `{ todo: true }` 与回调 `t.skip()`
  */
 
+import { detectLanguageFamily } from "./language-registry.mjs";
+import { buildLineStarts, offsetToLine } from "./text-lines.mjs";
+
+export { detectLanguageFamily };
+
 export const LEX_KIND = {
   CODE: 0,
   COMMENT: 1,
@@ -54,29 +59,6 @@ const PREFIX_CHARS = new Set([
 ]);
 
 const CONTROL_PARENS_KEYWORDS = new Set(["if", "while", "for", "with"]);
-
-/**
- * 识别文件路径对应的语言标识与词法族别
- * @param {string} filePath 文件路径
- * @returns {{ language: string, family: "c-like" | "hash-lang" }} 语言识别结果
- */
-export function detectLanguageFamily(filePath) {
-  const lower = String(filePath || "").toLowerCase();
-  if (/\.(?:py|pyw)$/.test(lower)) return { language: "python", family: "hash-lang" };
-  if (/\.rb$/.test(lower)) return { language: "ruby", family: "hash-lang" };
-  if (/\.(?:ts|tsx|mts|cts)$/.test(lower)) return { language: "ts", family: "c-like" };
-  if (/\.(?:js|jsx|mjs|cjs)$/.test(lower)) return { language: "js", family: "c-like" };
-  if (/\.go$/.test(lower)) return { language: "go", family: "c-like" };
-  if (/\.rs$/.test(lower)) return { language: "rust", family: "c-like" };
-  if (/\.java$/.test(lower)) return { language: "java", family: "c-like" };
-  if (/\.(?:kt|kts)$/.test(lower)) return { language: "kotlin", family: "c-like" };
-  if (/\.cs$/.test(lower)) return { language: "csharp", family: "c-like" };
-  if (/\.php$/.test(lower)) return { language: "php", family: "c-like" };
-  if (/\.(?:c|cc|cpp|cxx|h|hpp|hh)$/.test(lower)) return { language: "cpp", family: "c-like" };
-  if (/\.swift$/.test(lower)) return { language: "swift", family: "c-like" };
-  if (/\.dart$/.test(lower)) return { language: "dart", family: "c-like" };
-  return { language: "unknown", family: "c-like" };
-}
 
 function maskCharKeepNewline(ch) {
   return ch === "\n" || ch === "\r" ? ch : " ";
@@ -1140,29 +1122,6 @@ export function analyzeSourceLexemes(source, language, options = {}) {
  */
 export function maskCommentsAndStrings(source, language, options = {}) {
   return analyzeSourceLexemes(source, language, options).masked;
-}
-
-function buildLineStarts(text) {
-  const starts = [0];
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "\n") starts.push(i + 1);
-  }
-  return starts;
-}
-
-function offsetToLine(lineStarts, offset) {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lineStarts[mid] <= offset) {
-      if (mid === lineStarts.length - 1 || lineStarts[mid + 1] > offset) return mid + 1;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return 1;
 }
 
 /**

@@ -13,10 +13,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
-import { analyzeSourceLexemes, detectLanguageFamily, LEX_KIND } from "./lib/code-lexer.mjs";
+import { analyzeSourceLexemes, LEX_KIND } from "./lib/code-lexer.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
+import { detectLanguageFamily } from "./lib/language-registry.mjs";
 import { detectRepoAssets } from "./lib/repo-detect.mjs";
 import { splitTableRow, stripBackticks } from "./lib/markdown-table.mjs";
+import { buildLineStarts, stripBom } from "./lib/text-lines.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(__dirname, "..");
@@ -120,7 +122,7 @@ function extractCasesFromTestFile(repoDir, relFile, kind) {
   const absPath = path.join(repoDir, relFile);
   let rawSource;
   try {
-    rawSource = fs.readFileSync(absPath, "utf8").replace(/^\uFEFF/, "");
+    rawSource = stripBom(fs.readFileSync(absPath, "utf8"));
   } catch {
     return [];
   }
@@ -129,10 +131,7 @@ function extractCasesFromTestFile(repoDir, relFile, kind) {
   const { masked, kinds } = analyzeSourceLexemes(rawSource, language, { filePath: relFile });
   const lines = rawSource.split(/\r?\n/);
   const maskedLines = masked.split(/\r?\n/);
-  const lineStarts = [0];
-  for (let i = 0; i < rawSource.length; i += 1) {
-    if (rawSource[i] === "\n") lineStarts.push(i + 1);
-  }
+  const lineStarts = buildLineStarts(rawSource);
 
   const defaultLayer = kind === "e2e" ? "L3" : "L1";
   const entries = [];

@@ -44,14 +44,14 @@
 | 探针函数 | 量化检测逻辑与 v2 增强点 | 专治哪类隐藏 Bug |
 |---|---|---|
 | `assertNotClippedByOverflowAncestor` | 沿祖先链穿透 Shadow DOM，严格遵守 CSS `fixed` 与 **`absolute`（跳过中间 `static` 祖先）** 包含块规则计算可见面积 `>= 95%`；支持 `contain: paint` 与 `checkViewport: false` 长页面模式 | 弹层/菜单被祖先 `overflow-hidden` 或 `transform`/`contain` 包含块裁切，且不误伤长页面折叠线下方正常控件 |
-| `assertNotObscured` | 基于 `document.elementsFromPoint` 对元素中心及 4 个内缩角点采样（中心点被挡或遮挡比例 `>= 40%` 即阻断） | 元素在 DOM 里可见，但落入父背景之后（`z-index: -1`）或被兄弟/全屏遮罩挡住 |
-| `measureElementContrast` / `assertElementContrastAA` | 通过 1×1 Canvas 2D 原生解码 `oklch()`/`color-mix()`/`lab()` 等现代 CSS 颜色，**按真实 CSS stacking 离屏合成每层 `opacity`** 并计算 WCAG 2.1（正文 `>= 4.5:1` / 大字控件 `>= 3.0:1`） | 现代 Tailwind v4 主题或半透明禁用按钮（如 `disabled:opacity-50`）对比度失效或透明背景假绿 |
+| `assertNotObscured` | 基于 `elementsFromPoint` 对元素中心及 4 个内缩角点采样（中心点被挡或遮挡比例 `>= 40%` 即阻断）；位于 Shadow DOM 时同时沿着 `shadowHost` 逐层向上核验外层根不被全局弹层/遮罩覆盖 | 元素在 DOM 里可见，但落入父背景之后（`z-index: -1`）或被外层/全局遮罩挡住 |
+| `measureElementContrast` / `assertElementContrastAA` | 通过 1×1 Canvas 2D 原生解码 `oklch()`/`color-mix()`/`lab()` 等现代 CSS 颜色，**按真实 CSS stacking 离屏合成每层 `opacity`** 并计算 WCAG 2.1（正文 `>= 4.5:1` / 大字控件 `>= 3.0:1`），附带 `hasBackgroundImage` 检测，渐变/背景图下失败时提示人工复核 | 现代 Tailwind v4 主题或半透明禁用按钮（如 `disabled:opacity-50`）对比度失效、渐变背景或透明背景假绿 |
 | `assertNoOverlap` / `assertSiblingsNoOverlap` | 检测悬浮控件与输入区、或兄弟节点矩形交集 `<= 1px` | 悬浮按钮压住输入框、角标与标题相互打架 |
 | `assertWithinViewport` | 断言浮层四边全部处于当前视口内（偏差 `<= 2px`） | 右下角菜单、Tooltip 掉出屏幕边界 |
 | `assertNoHorizontalOverflow` | 检查页面或指定容器 `scrollWidth - clientWidth <= 2px` | 超长不换行 URL 或窄分屏撑出横向滚动条 |
 | `assertNoHorizontalClipOrZeroWidth` | 校验容器内交互控件宽度 `> 2px` 且不重叠、不被裁切 | 窄列下标题/按钮被挤压成 0px 消失 |
 | `assertBoundingBoxStable` | 对比状态切换前后 `boundingBox` 跳变 `<= 2px` | 状态切换、加载条显隐时页面上下跳动 |
-| `assertNoRawI18nKeys` | TreeWalker 排除 `<code>`/`<pre>`/`<kbd>`/`<samp>` 区域后扫描 `[object Object]`、`{{...}}` 与指定 `prefixes`（默认关闭高误报通用正则） | 漏配置 i18n Key、对象直出，同时不误杀技术文档与代码块 |
+| `assertNoRawI18nKeys` | TreeWalker（含 `WeakMap` 可见性缓存）排除 `<code>`/`<pre>`/`<kbd>`/`<samp>` 与隐藏节点后扫描正文及可见控件 `placeholder`/`aria-label`/`title` 属性（可通过 `checkAttributes: false` 关闭） | 漏配置正文或表单占位/无障碍属性 i18n Key、对象直出，同时不误杀代码块与隐藏元素 |
 | `attachErrorCollectors` | 统一收集 `pageerror`、`console.error`、`HTTP >= 400` 与 **`requestfailed`**（断网/CORS/拒绝连接），支持自定义忽略正则与 `dispose()` | 静默吞掉资源加载失败、接口 500 或断网白屏 |
 | `auditPageUI` | 非阻塞软收集审计，一次返回 `{ ok, checked, violations }` | 全量巡检或单页体检时一次性暴露全部布局与对比度问题 |
 

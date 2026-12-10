@@ -50,16 +50,16 @@ HealthScore = max(0, BaseScore - (P0 * 25 + P1 * 7 + P2 * 2 + P3 * 0.5))
 
 | 触发级别 | 适用时机 | 必跑内容与运行方式 |
 |---|---|---|
-| **T0 · 本地单点开发** | 修完一个 Bug 或局部特性（`< 2m`） | 跑 `node "<skill-dir>/scripts/select-tests.mjs" --repo . --tier T0`：仅跑首条轻量 `L0` + 命中 `git diff` / `@T0` 注解的定向单测 + 至多 3 个定向 E2E |
-| **T1 · PR 合并门禁** | 提交 PR 或合入主干前（`< 8m`） | 跑 `select-tests.mjs --tier T1`：全部 `L0` + 全量 `L1/L2` + Smoke 构建 + 命中变更域及 `@T0/@T1/@R0` 关键 E2E |
+| **T0 · 本地单点开发** | 修完一个 Bug 或局部特性（`< 2m`） | 跑 `node "<skill-dir>/bin/test-catalog.mjs" select --repo . --tier T0`（兼容直调 `scripts/select-tests.mjs`）：仅跑首条轻量 `L0` + 命中 `git diff` / `@T0` 注解的定向单测 + 至多 3 个定向 E2E |
+| **T1 · PR 合并门禁** | 提交 PR 或合入主干前（`< 8m`） | 跑 `node "<skill-dir>/bin/test-catalog.mjs" verify --repo . --tier T1 --strict`（或 `select --tier T1`）：全部 `L0` + 全量 `L1/L2` + Smoke 构建 + 命中变更域及 `@T0/@T1/@R0` 关键 E2E + 静态假绿门禁 |
 | **T2 · 全量审计与夜跑** | 大功能整合、专项找 Bug（可长运行） | 全部 `L3` E2E + 多主题/视口正交矩阵 + `L4` Live 真依赖轨道 + `L5` 性能/压测 + `M9` 白盒审计 + **人工目视审图** |
-| **T3 · 发版正式签核** | 正式打 Tag 发布前 | 跨 OS 打包与安装升级验证 + 走完《人工手操签核单》+ 1–2 个 30 分钟 SBTM 漫游 + `validate-catalog.mjs --strict --release --fail-on-block` |
+| **T3 · 发版正式签核** | 正式打 Tag 发布前 | 跨 OS 打包与安装升级验证 + 走完《人工手操签核单》+ 1–2 个 30 分钟 SBTM 漫游 + `node "<skill-dir>/bin/test-catalog.mjs" validate --strict --release --fail-on-block` |
 
 ---
 
 ## 四、防退化棘轮与“代码即目录”保鲜
 
 1. **一坑一回归**：每个 `P0`/`P1` 缺陷修复时，必须在最便宜层（`L1/L2/L3`）补入永久回归测试，并在测试源码注释或标题中标注 `@TC-xxx @R0 @T0` 与 `@covers <模块>`。
-2. **自动派生目录**：运行 `node "<skill-dir>/scripts/sync-catalog.mjs" --repo . --catalog docs/testing/TEST-CATALOG.md` 自动刷新目录自动化索引，仅维护标注区不伤手写内容。
+2. **自动派生目录**：运行 `node "<skill-dir>/bin/test-catalog.mjs" sync --repo . --catalog docs/testing/TEST-CATALOG.md`（兼容直调 `scripts/sync-catalog.mjs`）自动刷新目录自动化索引，仅维护标注区不伤手写内容。
 3. **工程棘轮只紧不松**：将类型错误 `= 0`、未豁免空 `catch`、关键包体积与基准 `p95` 写入 `L0/L2` 脚本，只许收紧不许退步。
 4. **Flaky 零容忍**：出现无代码修改抖动时，用并发栅栏 `createRaceBarrier()` 或多次迭代复现定位根因并 48 小时内修复，绝不靠删断言或堆砌重试掩盖。

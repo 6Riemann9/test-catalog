@@ -26,22 +26,23 @@
 仅在确有工程必要时（例如测试异步并发栅栏必须依赖事件循环让步），允许显式豁免并由脚本统计透明计数 `ignoredCount`：
 - 单测块豁免：`// test-catalog-ignore FG07`（或 `# test-catalog-ignore FG07`）置于用例前一行或行尾；
 - 整文件豁免：`// test-catalog-ignore-file FG05`（限文件前 12 行）。
+- **SARIF 2.1.0 输出**：传入 `--format sarif` 可生成合规 SARIF 日志直接接入 GitHub Code Scanning / IDE 诊断面板；一键门禁推荐直接调用 `test-catalog verify --strict [--mutate]`。
 
 ---
 
 ## 二、零依赖增量微变异探针（`mutate`）与全量变异工具升级
 
-**判定原则**：如果你故意把核心逻辑改坏（例如 `===` 改 `!==`、`>=` 改 `>`、`&&` 改 `||`、`true` 改 `false`），关联单测依然全部 PASS，则这组测试就是假绿。
+**判定原则**：如果你故意把核心逻辑改坏（例如 `===` 改 `!==`、`>=` 改 `>` / 紧贴 `i<n`、`&&` 改 `||`、`!flag` 改 `flag`、`+` 改 `-`、`true` 改 `false`），关联单测依然全部 PASS，则这组测试就是假绿。
 
-1. **单功能点极速闭环（3–10 秒）**：
+1. **单功能点极速闭环（支持省略 `--cmd` 自动按 T0 推导与 `--bail` 早停）**：
    ```bash
-   # 只对本次 git diff 改动行注入高信噪比变异，并要求至少杀死 80%
-   test-catalog mutate --target src/auth.ts --cmd "npx vitest run tests/auth.test.ts" --git-diff --min-score 80 --run
+   # 只对本次 git diff 改动行注入高信噪比变异，省略 --cmd 自动匹配关联测试，配合 --bail 不可达标时提前止损
+   test-catalog mutate --target src/auth.ts --git-diff --min-score 80 --bail --run
    ```
 2. **安全保障协议**：
-   - 先运行 `--cmd` 基线：基线未过绝不写盘（返回退出码 `2`）；
-   - 内存快照 + `os.tmpdir()` 应急备份 + `finally` 与 `SIGINT/SIGTERM` 字节级 `Buffer.compare` 还原校验；
-   - 自动识别 `SyntaxError`/`IndentationError`/`error TS` 等编译错误为 `COMPILE_ERROR` 并从有效分母剔除，绝不靠“搞挂编译”虚增得分。
+   - 先运行基线测试：基线未过绝不写盘（返回退出码 `2`）；
+   - 内存快照 + `os.tmpdir()` 应急备份 + `finally` 与 `SIGINT/SIGTERM` 字节级 `Buffer.compare` 还原校验 + 按 PID 校验释放互斥锁；
+   - 自动识别 `SyntaxError`/`IndentationError`/`error TS` 等编译错误为 `COMPILE_ERROR` 并从有效分母剔除；若全员编译报错则强制判 `FAIL`（`allCompileError: true`，即使 `minScore=0` 也禁止假绿通过）。
 3. **升级为项目原生全量变异引擎**（由 `test-catalog doctor` 自动探测）：
    - JS/TS：`npx stryker run`（StrykerJS）
    - Python：`mutmut run`（mutmut）
@@ -56,12 +57,13 @@
 1. **铁律**：编写实现与单元测试的会话/模型，**绝不能**在同一上下文里给自己的代码拍胸脯打分（“谁写代码，谁不打分”）。
 2. **标准二步操作**：
    ```bash
-   # Step 1：导出不含 commit 叙事的带行号源码、关联测试与客观假绿红旗数据包
-   test-catalog blind-audit --repo . --target src/pricing.py --out .tmp-blind-packet.md
+   # Step 1：导出不含 commit 叙事的带行号源码、关联测试与客观假绿红旗数据包（可用 --max-files 控快照体量，静态审计仍全量覆盖）
+   test-catalog blind-audit --repo . --target src/pricing.py --max-files 12 --out .tmp-blind-packet.md
 
-   # Step 2：新开零记忆会话 / 独立只读 Subagent / 异构模型，仅根据该数据包打出盲审报告后校验证据门禁
-   test-catalog blind-audit --verify .tmp-blind-report.md --min-score 85 --fail-on-p0 --fail-on-p1
+   # Step 2：新开零记忆会话 / 独立只读 Subagent / 异构模型，仅根据该数据包打出盲审报告后做实盘证据门禁
+   test-catalog blind-audit --verify .tmp-blind-report.md --repo . --min-score 85 --fail-on-p0 --fail-on-p1
    ```
+   > 传 `--repo` 后，`--verify` 会核验报告中开放缺陷的每条 `file:line` 真实存在且行号不越界（拦截 `hallucinated_evidence`），并检查 `APPROVE` 与开放 `P0`/低分的逻辑矛盾（拦截 `verdict_inconsistent`），同时严格禁止跨列表项/标题/表格借用行号。
 3. **两段式止损与防死循环协议**：
    - **全仓盲审封顶 1 轮**：单次发布周期只跑 1 轮全仓冷启动盲审（仅在发生跨模块架构大改时允许再补 1 轮）；
    - **单点修复严禁重跑全仓**：当主评审总分达标且仅剩明确单点 P0/P1 时，完成精准修复、补充回归单测并通过本地自检后，仅针对本次改动文件做轻量定向复核（如 `blind-audit --target <改动文件>` 或 Diff 核验）即可放行，避免换新冷启动审稿人反复通读全仓陷入发散死循环。

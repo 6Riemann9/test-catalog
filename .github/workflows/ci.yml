@@ -75,7 +75,7 @@ jobs:
           EOF
           (cd "$TMP_PW" && npm init -y >/dev/null && npm install --no-audit --no-fund --save-dev @playwright/test @types/node typescript@5 >/dev/null && npx tsc --strict --noEmit --skipLibCheck --target ES2022 --module ESNext --moduleResolution Bundler --lib es2022,dom,dom.iterable smoke.ts)
 
-      - name: Dogfood self checks (v3.0 CLI, anti-false-green audit, mutation probe, blind audit & sync on Linux & Windows)
+      - name: Dogfood self checks (v3.1 CLI, verify gate, SARIF, mutation probe, blind audit & sync on Linux & Windows)
         if: matrix.node-version == '24'
         shell: bash
         run: |
@@ -84,6 +84,9 @@ jobs:
           node bin/test-catalog.mjs recon --repo . --json >/dev/null
           node bin/test-catalog.mjs select --repo . --target "scripts/lib/scoring.mjs" --json >/dev/null
           node bin/test-catalog.mjs audit-tests --repo . --strict --json >/dev/null
+          node bin/test-catalog.mjs audit-tests --repo . --format sarif >/dev/null
           node bin/test-catalog.mjs mutate --repo . --target scripts/lib/scoring.mjs --cmd "node --test tests/validate-catalog.test.mjs" --max-mutants 8 --min-score 75 --run --json >/dev/null
+          node bin/test-catalog.mjs mutate --repo . --target scripts/lib/scoring.mjs --max-mutants 6 --min-score 75 --run --json >/dev/null
+          node bin/test-catalog.mjs verify --repo . --target scripts/lib/scoring.mjs --strict --mutate --json >/dev/null
           node bin/test-catalog.mjs blind-audit --repo . --target "scripts/lib/scoring.mjs" --json >/dev/null
           node bin/test-catalog.mjs sync --repo . --dry-run --json >/dev/null

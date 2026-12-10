@@ -12,7 +12,7 @@
     },
     "scoring": {
       "type": "object",
-      "description": "Catalog/ledger release health scoring configuration (supports legacy top-level baseScore/passThreshold/penalties as well)",
+      "description": "Catalog/ledger release health scoring configuration (supports legacy top-level baseScore/passThreshold/blockOnP0/penalties as well)",
       "additionalProperties": false,
       "properties": {
         "baseScore": {
@@ -24,16 +24,20 @@
           "type": "number",
           "minimum": 0,
           "maximum": 100,
-          "default": 60
+          "default": 80
+        },
+        "blockOnP0": {
+          "type": "boolean",
+          "default": true
         },
         "penalties": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "P0": { "type": "number", "minimum": 0, "default": 30 },
-            "P1": { "type": "number", "minimum": 0, "default": 15 },
-            "P2": { "type": "number", "minimum": 0, "default": 5 },
-            "P3": { "type": "number", "minimum": 0, "default": 1 }
+            "P0": { "type": "number", "minimum": 0, "default": 25 },
+            "P1": { "type": "number", "minimum": 0, "default": 7 },
+            "P2": { "type": "number", "minimum": 0, "default": 2 },
+            "P3": { "type": "number", "minimum": 0, "default": 0.5 }
           }
         }
       }
@@ -48,6 +52,10 @@
       "minimum": 0,
       "maximum": 100,
       "description": "Legacy v2.1 flat scoring field (prefer scoring.passThreshold)"
+    },
+    "blockOnP0": {
+      "type": "boolean",
+      "description": "Legacy v2.1 flat scoring field (prefer scoring.blockOnP0)"
     },
     "penalties": {
       "type": "object",
@@ -65,7 +73,7 @@
       "description": "Custom test runner & language adapters",
       "items": {
         "type": "object",
-        "required": ["name", "testCommand"],
+        "required": ["name"],
         "additionalProperties": false,
         "properties": {
           "name": { "type": "string", "minLength": 1 },
@@ -78,27 +86,25 @@
             "type": ["string", "null"],
             "default": null
           },
-          "testCommand": {
-            "type": "string",
-            "minLength": 1,
-            "description": "Template command supporting {{files}} placeholder"
-          },
-          "smokeCommand": {
+          "unitCommand": {
             "type": ["string", "null"],
-            "default": null
+            "default": null,
+            "description": "Unit test command template supporting {{files}} placeholder"
+          },
+          "e2eCommand": {
+            "type": ["string", "null"],
+            "default": null,
+            "description": "E2E test command template supporting {{files}} placeholder"
+          },
+          "staticCommand": {
+            "type": ["string", "null"],
+            "default": null,
+            "description": "Static check / linter command"
           },
           "mutationCommand": {
             "type": ["string", "null"],
-            "default": null
-          },
-          "tier": {
-            "type": "string",
-            "enum": ["T0", "T1", "T2"],
-            "default": "T0"
-          },
-          "enabled": {
-            "type": "boolean",
-            "default": true
+            "default": null,
+            "description": "Native full mutation testing command recommendation"
           }
         }
       },
@@ -129,11 +135,11 @@
         },
         "maxMockToAssertRatio": {
           "type": "number",
-          "exclusiveMinimum": 0,
+          "minimum": 0,
           "default": 1.5
         },
         "minAssertsPerTest": {
-          "type": "integer",
+          "type": "number",
           "minimum": 0,
           "default": 1
         }
@@ -156,9 +162,9 @@
           "default": 60
         },
         "timeoutMs": {
-          "type": "integer",
-          "minimum": 100,
-          "default": 10000
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "default": null
         },
         "excludePaths": {
           "type": "array",

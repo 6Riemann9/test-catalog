@@ -582,3 +582,72 @@ test("v3.0 八轮盲审回归：AVA serial/Vitest 修饰符（for/skipIf/runIf/f
   assert.equal(tsBangMasked.includes('a"b'), false);
   assert.equal(tsBangMasked.includes('c"d'), false);
 });
+
+test("v3.1 词法与块抽取：Rust 代理对字符字面量、test.each 模板、Python 混合缩进、嵌套测试与 ?. 跳过守卫", () => {
+  // 1. Rust 非 BMP emoji 字符字面量 `'🚀'`（UTF-16 length=2）与生字符字面量不影响后续代码掩码
+  const rustSrc = [
+    "#[test]",
+    "fn emoji_char_test() {",
+    "    let ch = '🚀';",
+    '    let msg = "secret \\"quote\\"";',
+    "    assert_ne!(ch, 'x');",
+    "}"
+  ].join("\n");
+  const rustMasked = maskCommentsAndStrings(rustSrc, "rust");
+  assert.equal(rustMasked.includes("assert_ne!"), true);
+  assert.equal(rustMasked.includes("secret"), false);
+  const rustBlocks = extractTestBlocks(rustSrc, rustMasked, "rust");
+  assert.equal(rustBlocks.length, 1);
+  assert.equal(rustBlocks[0].name, "emoji_char_test");
+
+  // 2. Tagged template `test.each` 表格驱动测试
+  const eachSrc = [
+    "test.each`",
+    "  a | b",
+    "  1 | 1",
+    '`("table %i", ({ a, b }) => {',
+    "  expect(a).toBe(b);",
+    "});"
+  ].join("\n");
+  const eachBlocks = extractTestBlocks(eachSrc, maskCommentsAndStrings(eachSrc, "js"), "js");
+  assert.equal(eachBlocks.length, 1);
+  assert.equal(eachBlocks[0].maskedBody.includes("toBe"), true);
+
+  // 3. Python Tab+Space 混合缩进对齐（tabstop=4）与条件 skip
+  const pyTabSrc = [
+    "def test_mixed_indent():",
+    "\tif not has_gpu:",
+    "        pytest.skip('need gpu')",
+    "\tassert compute() == 42",
+    "",
+    "def test_unconditional_skip():",
+    "\tpytest.skip('wip')",
+    "    assert True"
+  ].join("\n");
+  const pyTabBlocks = extractTestBlocks(pyTabSrc, maskCommentsAndStrings(pyTabSrc, "python"), "python");
+  assert.equal(pyTabBlocks.length, 2);
+  assert.equal(pyTabBlocks[0].skipped, false);
+  assert.equal(pyTabBlocks[0].maskedBody.includes("compute()"), true);
+  assert.equal(pyTabBlocks[1].skipped, true);
+
+  // 4. 嵌套 test/t.test 捕获 childRelativeSpans；可选链 `?.` 不误判为三元条件跳过
+  const nestedSrc = [
+    'test("outer", async (t) => {',
+    '  await t.test("inner", () => {',
+    "    assert.ok(true);",
+    "  });",
+    "});",
+    'test("optional chain then skip", (t) => {',
+    "  const v = cfg?.flag;",
+    '  t.skip("unconditional after ?.");',
+    "});"
+  ].join("\n");
+  const nestedBlocks = extractTestBlocks(nestedSrc, maskCommentsAndStrings(nestedSrc, "js"), "js");
+  const outer = nestedBlocks.find((b) => b.name === "outer");
+  assert.ok(outer);
+  assert.equal(Array.isArray(outer.childRelativeSpans), true);
+  assert.equal(outer.childRelativeSpans.length, 1);
+  const optChainSkip = nestedBlocks.find((b) => b.name === "optional chain then skip");
+  assert.ok(optChainSkip);
+  assert.equal(optChainSkip.skipped, true);
+});

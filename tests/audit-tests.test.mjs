@@ -933,3 +933,113 @@ test("v3.0 九轮盲审回归：Python 行尾注释/分号/括号永真断言必
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v3.1 审计回归：条件 skip 仍审主体、嵌套测试断言隔离、Mock 链式去重与 HTTP .patch 不误计、SARIF 输出", () => {
+  const tmp = makeTmpDir("tc-audit-v31-");
+  try {
+    fs.writeFileSync(
+      path.join(tmp, "cond_and_mock.test.mjs"),
+      [
+        'import { test } from "node:test";',
+        'test("cond skip hides fg02", (t) => {',
+        '  if (!process.env.GPU) t.skip("no gpu");',
+        "  expect(1 === 1).toBe(true);",
+        "});",
+        'test("nested outer without direct assert", async (t) => {',
+        '  await t.test("inner ok", () => { expect(2).toBe(2); });',
+        "});",
+        'test("swallow variations", async () => {',
+        "  try { work(); } catch (e) { ; }",
+        "  await fetchUser().catch(function () {});",
+        "  expect(1).toBe(1);",
+        "});",
+        'test("chain mock and http patch", async () => {',
+        "  vi.spyOn(svc, 'get')",
+        "    .mockReturnValue(vi.fn());",
+        "  await client.patch('/users/1', { a: 1 });",
+        "  await client.patch('/users/2', { b: 2 });",
+        "  await client.patch('/users/3', { c: 3 });",
+        "  expect(svc.get()).toBeDefined();",
+        "});"
+      ].join("\n")
+    );
+    fs.writeFileSync(
+      path.join(tmp, "test_py_ellipsis.py"),
+      [
+        "def test_py_ellipsis_catch():",
+        "    try:",
+        "        risky()",
+        "    except Exception:",
+        "        ...",
+        "    assert 1 == 1"
+      ].join("\n")
+    );
+    fs.writeFileSync(
+      path.join(tmp, "nested_retry.spec.ts"),
+      [
+        'test.describe("outer", () => {',
+        "  test.describe.configure({ retries: 4 });",
+        '  test.describe("inner", () => {',
+        '    test("ok", async () => { const res = compute(); expect(res).toBe(42); });',
+        "  });",
+        "});"
+      ].join("\n")
+    );
+
+    const res = auditTestFiles(tmp, ["cond_and_mock.test.mjs", "test_py_ellipsis.py", "nested_retry.spec.ts"], {
+      strict: true,
+      maxMockToAssertRatio: 1
+    });
+
+    const jsFindings = res.findings.filter((f) => f.file === "cond_and_mock.test.mjs");
+    assert.equal(
+      jsFindings.some((f) => f.testName === "cond skip hides fg02" && f.rule === "FG02"),
+      true,
+      "条件跳过不应屏蔽同测内的 FG02 恒真断言"
+    );
+    assert.equal(
+      jsFindings.some((f) => f.testName === "nested outer without direct assert" && f.rule === "FG01"),
+      true,
+      "外层测试不得借用子 t.test 的断言逃避 FG01"
+    );
+    assert.equal(
+      jsFindings.filter((f) => f.testName === "swallow variations" && f.rule === "FG03").length >= 1,
+      true,
+      "应检出分号空 catch 与匿名 function .catch"
+    );
+    assert.equal(
+      jsFindings.some((f) => f.rule === "FG05"),
+      false,
+      "跨行链式 vi.spyOn(...).mockReturnValue(vi.fn()) 仅计 1 次，且 JS client.patch() 不应计为 mock"
+    );
+
+    const pyFindings = res.findings.filter((f) => f.file === "test_py_ellipsis.py");
+    assert.equal(pyFindings.some((f) => f.rule === "FG03"), true, "应检出 Python except: ... 空吞异常");
+    assert.equal(pyFindings.some((f) => f.rule === "FG02"), true, "应检出 assert 1 == 1");
+
+    const fg07Findings = res.findings.filter((f) => f.file === "nested_retry.spec.ts" && f.rule === "FG07");
+    assert.equal(fg07Findings.length, 1, "嵌套 describe 内的 configure 不应重复上报 FG07");
+
+    // 验证 CLI --format sarif 输出符合 SARIF 2.1.0 结构
+    const cli = spawnSync(
+      process.execPath,
+      [
+        path.join(repoRoot, "scripts", "audit-tests.mjs"),
+        "--repo",
+        tmp,
+        "--target",
+        "nested_retry.spec.ts",
+        "--format",
+        "sarif"
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(cli.status, 0, cli.stderr);
+    const sarif = JSON.parse(cli.stdout);
+    assert.equal(sarif.version, "2.1.0");
+    assert.equal(Array.isArray(sarif.runs), true);
+    assert.equal(sarif.runs[0].results.some((r) => r.ruleId === "FG07"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

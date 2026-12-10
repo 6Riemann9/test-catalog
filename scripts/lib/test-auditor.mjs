@@ -31,13 +31,71 @@ const WEAK_EXPECT_MATCHER_RE =
 const WEAK_OTHER_ASSERT_CALL_RE =
   /\b(?:assert\.ok|t\.(?:truthy|falsy)|(?:self\.|unittest\.)?(?:assertIsNotNone|assertNotNull)|Assertions?\.assertNotNull|Assert\.(?:IsNotNull|NotNull))\s*\(/g;
 
-// 非 expect 类的强/普通断言原语（涵盖 JS 裸 assert()、AVA t.*、Rust assert!/debug_assert*!/matches!、Kotlin 泛型 assertFailsWith<E>、Python unittest、Ruby Minitest、Swift #expect/#require、C# 泛型 Assert 与 PHPUnit）
+// 非 expect 类的强/普通断言原语（涵盖 JS 裸 assert()、AVA t.*、Rust assert!/debug_assert*!/matches!、Kotlin 泛型 assertFailsWith<E>、Python unittest、Ruby Minitest、Swift #expect/#require、C# 泛型 Assert、Go tb.*/suite 与 PHPUnit）
 const NON_EXPECT_ASSERT_RE =
-  /(?!\bconsole\.assert\b)(?:\b(?:(?:debug_)?assert(?:_[A-Za-z0-9_]+)?!|matches!|assertThat|pytest\.raises|XCTAssert[A-Za-z0-9_]*|Mockito\.verify)\s*\(|\bassert(?:FailsWith|Throws)\s*<[^>]+>\s*(?:\(|\{)|(?<![.$])\bassert\s*\(|\b(?:assert|refute|must|wont)(?:_[A-Za-z0-9_]+)+(?:\s*\(|\s+(?![ \t]*(?:\r?\n|$)))|\brefute(?:\s*\(|\s+(?![ \t]*(?:\r?\n|$)))|\bassert\.[A-Za-z0-9_]+\s*\(|\.\s*Should\s*\(\s*\)\s*\.|(?:\.|->)\s*should(?:\s*\(|\.(?:equal|eql|be|have|include|contain|match|throw|exist|not)\b)|(?:^|[;:\n])[ \t]*assert\s+(?![ \t]*(?:\r?\n|$))|\b(?:self\.|unittest\.)?assert[A-Z][A-Za-z0-9_]*\s*\(|\bt\.(?:is|not|deepEqual|notDeepEqual|like|true|false|throws|throwsAsync|notThrows|notThrowsAsync|regex|notRegex|assert|pass|fail|snapshot|Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\brequire\.[A-Za-z0-9_]+\s*\(|\b(?:Assert|Assertions?)\.[A-Za-z0-9_]+(?:\s*<[^>]+>)?\s*\(|\$this->(?:assert|expect)[A-Za-z0-9_]*\s*\(|\b(?:EXPECT|ASSERT)_[A-Z0-9_]+\s*\(|(?<![A-Za-z0-9_])#(?:expect|require)\s*\(|\b(?:assert[A-Z][A-Za-z0-9_]*|expect[A-Z][A-Za-z0-9_]*|auditPageUI|std\.testing\.expect[A-Za-z0-9_]*)\s*\()/gm;
+  /(?!\bconsole\.assert\b)(?:\b(?:(?:debug_)?assert(?:_[A-Za-z0-9_]+)?!|matches!|assertThat|pytest\.raises|XCTAssert[A-Za-z0-9_]*|Mockito\.verify)\s*\(|\bassert(?:FailsWith|Throws)\s*<[^>]+>\s*(?:\(|\{)|(?<![.$])\bassert\s*\(|\b(?:assert|refute|must|wont)(?:_[A-Za-z0-9_]+)+(?:\s*\(|\s+(?![ \t]*(?:\r?\n|$)))|\brefute(?:\s*\(|\s+(?![ \t]*(?:\r?\n|$)))|\bassert\.[A-Za-z0-9_]+\s*\(|\.\s*Should\s*\(\s*\)\s*\.|(?:\.|->)\s*should(?:\s*\(|\.(?:equal|eql|be|have|include|contain|match|throw|exist|not)\b)|(?:^|[;:\n])[ \t]*assert\s+(?![ \t]*(?:\r?\n|$))|\b(?:self\.|unittest\.)?assert[A-Z][A-Za-z0-9_]*\s*\(|\b(?:t|tb)\.(?:is|not|deepEqual|notDeepEqual|like|true|false|throws|throwsAsync|notThrows|notThrowsAsync|regex|notRegex|assert|pass|fail|snapshot|Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\bs\.(?:Equal|NotEqual|True|False|NoError|Error|Nil|NotNil)\s*\(|\bs\.Require\s*\(\s*\)|\brequire\.[A-Za-z0-9_]+\s*\(|\b(?:Assert|Assertions?)\.[A-Za-z0-9_]+(?:\s*<[^>]+>)?\s*\(|\$this->(?:assert|expect)[A-Za-z0-9_]*\s*\(|\b(?:EXPECT|ASSERT)_[A-Z0-9_]+\s*\(|(?<![A-Za-z0-9_])#(?:expect|require)\s*\(|\b(?:assert[A-Z][A-Za-z0-9_]*|expect[A-Z][A-Za-z0-9_]*|auditPageUI|std\.testing\.expect[A-Za-z0-9_]*)\s*\()/gm;
 
-// 链式 vi.spyOn(...).mockReturnValue(...) 在同语句内仅计数 1 次，避免 FG05 双重计数
-const MOCK_COUNT_RE =
-  /\b(?:vi|jest|sinon)\.(?:mock|spyOn|stub|fn)\s*\([^;\n]*|\.(?:mockImplementation|mockReturnValue|mockResolvedValue|mockRejectedValue)\s*\(|\bunittest\.mock\b|@patch\b|\bMagicMock\b|\bmocker\.patch\b|\bgomock\.NewController\b|\bmockall::/g;
+const STANDALONE_MOCK_RE =
+  /\b(?:t\.)?mock\.(?:method|fn|module|getter)\s*\(|\b(?:page|context)\.route\s*\(|\bunittest\.mock\b|\bMagicMock\b|\bmocker\.patch\b|\bgomock\.NewController\b|\bmockall::|\bMockito\.mock\s*\(|@Mock\b|\bnew\s+Mock\s*<|\.(?:mockImplementation|mockReturnValue|mockResolvedValue|mockRejectedValue)(?:Once)?\s*\(/gm;
+const PYTHON_PATCH_RE = /(?:^|[\s\n])@(?:unittest\.mock\.)?patch\b|(?<![.\w$])patch\s*\(/gm;
+
+/**
+ * 精准统计活跃代码中的 Mock 次数（将跨行链式 vi.spyOn(...).mockReturnValue(...) 合并记为 1 次）
+ */
+function countMockOccurrences(maskedText, language = "") {
+  const buf = maskedText.split("");
+  let count = 0;
+  const chainStarterRe = /\b(?:vi|jest|sinon)\.(?:mock|spyOn|stub|fn)\s*\(/g;
+
+  for (const m of maskedText.matchAll(chainStarterRe)) {
+    if (buf[m.index] === " ") continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findMatchingDelimiter(maskedText, openParen, "(", ")");
+    if (closeParen < openParen) continue;
+    count += 1;
+
+    let chainEnd = closeParen;
+    // 沿 `.mockXxx(...)` 跨行链式调用继续消费并合并计数
+    while (chainEnd + 1 < maskedText.length) {
+      let pos = chainEnd + 1;
+      while (pos < maskedText.length && /\s/.test(maskedText[pos])) pos += 1;
+      if (maskedText[pos] !== ".") break;
+      const tailSlice = maskedText.slice(pos);
+      const chainMethod =
+        /^\.\s*(?:mockImplementation|mockReturnValue|mockResolvedValue|mockRejectedValue|mockName)(?:Once)?\s*\(/.exec(
+          tailSlice
+        );
+      if (!chainMethod) break;
+      const mOpen = pos + chainMethod[0].length - 1;
+      const mClose = findMatchingDelimiter(maskedText, mOpen, "(", ")");
+      if (mClose < mOpen) break;
+      chainEnd = mClose;
+    }
+
+    for (let k = m.index; k <= chainEnd && k < buf.length; k += 1) {
+      if (buf[k] !== "\n") buf[k] = " ";
+    }
+  }
+
+  const remaining = buf.join("");
+  const extraMatches = remaining.match(STANDALONE_MOCK_RE) || [];
+  const pythonMatches = language === "python" ? remaining.match(PYTHON_PATCH_RE) || [] : [];
+  return count + extraMatches.length + pythonMatches.length;
+}
+
+/** 擦除嵌套子 test() 块区间（保持字符索引与换行完全对齐），避免外层块重复计数 */
+function eraseSpansPreservingLines(text, spans) {
+  if (!spans || spans.length === 0) return text;
+  const buf = text.split("");
+  for (const sp of spans) {
+    const start = Math.max(0, sp.start);
+    const end = Math.min(buf.length - 1, sp.end);
+    for (let k = start; k <= end; k += 1) {
+      if (buf[k] !== "\n") buf[k] = " ";
+    }
+  }
+  return buf.join("");
+}
 
 /**
  * 统一路径通配匹配（兼容顶层目录通配，如 `prefix/fixtures/**` 与递归目录前缀匹配 `fixtures/a.ts`）
@@ -187,7 +245,17 @@ function analyzeBlockAssertions(block, language) {
   const expectSpans = [];
   const tautologies = [];
 
-  // 1. 匹配所有 expect(...) / Expect(...) / expect.poll(...) / expect.soft(...) 调用并消费完整参数括号与链式方法
+  // 1. 先识别 expect.assertions(n) / expect.hasAssertions() 显式异步断言数契约
+  const expectCountRe = /\bexpect\.(?:assertions|hasAssertions)\s*\(/g;
+  for (const cm of masked.matchAll(expectCountRe)) {
+    const openParen = cm.index + cm[0].length - 1;
+    const closeParen = findMatchingDelimiter(masked, openParen, "(", ")");
+    if (closeParen < openParen) continue;
+    strongExpects += 1;
+    expectSpans.push({ start: cm.index, end: closeParen + 1 });
+  }
+
+  // 2. 匹配所有 expect(...) / Expect(...) / expect.poll(...) / expect.soft(...) 调用并消费完整参数括号与链式方法
   const expectCallRe = /\b(?:expect|Expect)(?:\.(?:poll|soft))?\s*\(/g;
   for (const m of masked.matchAll(expectCallRe)) {
     const openParen = m.index + m[0].length - 1;
@@ -244,25 +312,41 @@ function analyzeBlockAssertions(block, language) {
 
       // FG02 恒等/永真检查（括号配对取完整左/右表达式并剥除行内注释空格）
       const rawLeft = sliceRawByMaskedTrim(raw, masked, openParen + 1, closeParen).trim();
+      const innerEqMatch = /^\(?\s*([^=!<>()]+?)\s*(?:===|==)\s*([^=!<>()]+?)\s*\)?$/.exec(rawLeft);
+      const isBooleanTrueExpr =
+        rawLeft === "true" ||
+        (innerEqMatch !== null && isSimpleSelfIdentity(innerEqMatch[1], innerEqMatch[2]));
+
       if (
-        (["toBeTruthy", "be_truthy"].includes(lastSegment) && !hasNegation && (rawLeft === "true" || rawLeft === "1")) ||
+        (["toBeTruthy", "be_truthy"].includes(lastSegment) && !hasNegation && (isBooleanTrueExpr || rawLeft === "1")) ||
         (["toBeFalsy", "be_falsy"].includes(lastSegment) &&
           !hasNegation &&
           (rawLeft === "false" || rawLeft === "0" || rawLeft === "null" || rawLeft === "undefined")) ||
-        (lastSegment === "toBeTrue" && !hasNegation && rawLeft === "true") ||
+        (lastSegment === "toBeTrue" && !hasNegation && isBooleanTrueExpr) ||
         (lastSegment === "toBeFalse" && !hasNegation && rawLeft === "false") ||
-        (lastSegment === "true" && segments.includes("to") && !hasNegation && rawLeft === "true")
+        (lastSegment === "true" && segments.includes("to") && !hasNegation && isBooleanTrueExpr)
       ) {
         tautologies.push(`expect(${rawLeft}).${lastSegment}()`);
       } else if (
         matcherArgOpen >= 0 &&
         matcherArgClose > matcherArgOpen &&
-        ["toBe", "toEqual", "toStrictEqual", "equal", "eql", "eq", "be"].includes(lastSegment) &&
-        !hasNegation
+        ["toBe", "toEqual", "toStrictEqual", "equal", "eql", "eq", "be"].includes(lastSegment)
       ) {
         const rawRight = sliceRawByMaskedTrim(raw, masked, matcherArgOpen + 1, matcherArgClose).trim();
-        if (isSimpleSelfIdentity(rawLeft, rawRight)) {
-          tautologies.push(`${rawLeft} === ${rawRight}`);
+        if (!hasNegation) {
+          if (
+            isSimpleSelfIdentity(rawLeft, rawRight) ||
+            (["true", "True"].includes(rawRight) &&
+              innerEqMatch !== null &&
+              isSimpleSelfIdentity(innerEqMatch[1], innerEqMatch[2]))
+          ) {
+            tautologies.push(`${rawLeft} === ${rawRight}`);
+          }
+        } else if (
+          (rawLeft === "true" && rawRight === "false") ||
+          (rawLeft === "false" && rawRight === "true")
+        ) {
+          tautologies.push(`expect(${rawLeft}).not.${lastSegment}(${rawRight})`);
         }
       }
 
@@ -375,6 +459,12 @@ function analyzeBlockAssertions(block, language) {
   }
   if (/(?:^|[;:\n])[ \t]*assert\s+(?:True|1)\s*(?:,[^;\r\n]*)?(?=[ \t]*(?:;|\r?\n|$))/m.test(restMasked)) {
     tautologies.push("assert True");
+  }
+  if (/(?:^|[;:\n])[ \t]*assert\s+not\s+(?:False|0)\s*(?:,[^;\r\n]*)?(?=[ \t]*(?:;|\r?\n|$))/m.test(restMasked)) {
+    tautologies.push("assert not False");
+  }
+  if (/(?:^|[;:\n])[ \t]*assert\s+(?:True\s+is\s+True|False\s+is\s+False)\s*(?:,[^;\r\n]*)?(?=[ \t]*(?:;|\r?\n|$))/m.test(restMasked)) {
+    tautologies.push("assert True is True");
   }
   const pyEqRe = /(?:^|[;:\n])[ \t]*assert\s+([^=;\r\n]+?)\s*==\s*([^,;\r\n]+?)(?:\s*,[^;\r\n]*)?(?=[ \t]*(?:;|\r?\n|$))/gm;
   for (const m of restMasked.matchAll(pyEqRe)) {
@@ -534,7 +624,12 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
       continue;
     }
 
-    const analysis = analyzeBlockAssertions(block, language);
+    const effMaskedBody = eraseSpansPreservingLines(block.maskedBody, block.childRelativeSpans);
+    const effRawBody = eraseSpansPreservingLines(block.rawBody, block.childRelativeSpans);
+    const analysis = analyzeBlockAssertions(
+      { ...block, rawBody: effRawBody, maskedBody: effMaskedBody },
+      language
+    );
     fileAssertTotal += analysis.totalAsserts;
 
     if (analysis.totalAsserts < minAsserts && minAsserts > 0) {
@@ -546,11 +641,13 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
     }
 
     const hasEmptyCatch =
-      /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(block.maskedBody) ||
-      /\.catch\s*\(\s*(?:\([^)]*\)|[A-Za-z0-9_$]+)?\s*=>\s*(?:\{\s*\}|null|undefined|void\s+0)\s*\)/.test(
-        block.maskedBody
+      /\bcatch\s*(?:\([^)]*\))?\s*\{\s*;*\s*\}/.test(effMaskedBody) ||
+      /\.catch\s*\(\s*(?:(?:function(?:\s+[A-Za-z0-9_$]+)?\s*\([^)]*\)\s*\{\s*;*\s*\})|(?:(?:\([^)]*\)|[A-Za-z0-9_$]+)?\s*=>\s*(?:\{\s*;*\s*\}|null|undefined|void\s+0)))\s*\)/.test(
+        effMaskedBody
       ) ||
-      /\bexcept(?:\s+[^:\r\n]+)?:\s*(?:\s*\r?\n)*[ \t]*pass\b/.test(block.maskedBody);
+      /\bexcept(?:\s+[^:\r\n]+)?:\s*(?:\s*\r?\n)*[ \t]*(?:pass|\.\.\.)(?=[ \t]*(?:\r?\n|$))/.test(
+        effMaskedBody
+      );
     if (hasEmptyCatch) {
       record("FG03", "error", `测试 "${block.name}" 存在空 catch / Promise .catch 吞错或 except: pass`);
     }
@@ -565,11 +662,11 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
     const blockHasFakeTimers =
       globalHooksFakeTimers ||
       enclosingDescribeFakeTimers ||
-      /\b(?:useFakeTimers|mock\.timers|freezegun|lolex)\b/i.test(block.maskedBody);
+      /\b(?:useFakeTimers|mock\.timers|freezegun|lolex)\b/i.test(effMaskedBody);
     const hasHardSleep =
-      /\b(?:time\.[Ss]leep|Thread\.[Ss]leep|Task\.Delay)\s*\(/.test(block.maskedBody) ||
-      /\.waitForTimeout\s*\(/.test(block.maskedBody) ||
-      (/\bsetTimeout\s*\(/.test(block.maskedBody) && !blockHasFakeTimers);
+      /\b(?:time\.[Ss]leep|Thread\.[Ss]leep|Task\.Delay)\s*\(/.test(effMaskedBody) ||
+      /\.waitForTimeout\s*\(/.test(effMaskedBody) ||
+      (/\bsetTimeout\s*\(/.test(effMaskedBody) && !blockHasFakeTimers);
     if (hasHardSleep && !blockHasFakeTimers) {
       record(
         "FG07",
@@ -578,10 +675,10 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
       );
     }
     let retryCount = null;
-    if ((language === "js" || language === "ts") && block.maskedBody.startsWith("(")) {
-      const topArgs = splitTopLevelArgs(block.maskedBody, 0, block.maskedBody.length - 1);
+    if ((language === "js" || language === "ts") && effMaskedBody.startsWith("(")) {
+      const topArgs = splitTopLevelArgs(effMaskedBody, 0, effMaskedBody.length - 1);
       for (const argSpan of topArgs) {
-        const argText = block.maskedBody.slice(argSpan.start, argSpan.end).trim();
+        const argText = effMaskedBody.slice(argSpan.start, argSpan.end).trim();
         if (argText.startsWith("{")) {
           const optRetry = /\bretr(?:y|ies)\s*:\s*([3-9]|\d{2,})\b/.exec(argText);
           if (optRetry) {
@@ -594,7 +691,7 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
     if (!retryCount) {
       const highRetryMatch =
         /(?:test\.use|test\.describe\.configure|describe\.configure)\s*\([^)]*\bretr(?:y|ies)\s*:\s*([3-9]|\d{2,})\b|\bjest\.retryTimes\s*\(\s*([3-9]|\d{2,})|\bthis\.retries\s*\(\s*([3-9]|\d{2,})/.exec(
-          block.maskedBody
+          effMaskedBody
         );
       if (highRetryMatch) {
         retryCount = highRetryMatch[1] || highRetryMatch[2] || highRetryMatch[3];
@@ -609,12 +706,17 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
     }
   }
 
-  // 文件级高重试配置（支持 { mode: 'parallel', retries: 3 } 等多字段对象）
+  // 文件级高重试配置（仅扫描测试块外层顶层区域，防止与块级配置重复双重告警）
+  const fileLevelMaskedBuf = masked.split("");
+  for (const bs of blockSpanOffsets) {
+    eraseRange(fileLevelMaskedBuf, bs.startOff, bs.endOff);
+  }
+  const fileLevelMasked = fileLevelMaskedBuf.join("");
   const fileRetryRe =
     /\btest\.describe\.configure\s*\(\s*\{[^}]*\bretr(?:y|ies)\s*:\s*([3-9]|\d{2,})|\bjest\.retryTimes\s*\(\s*([3-9]|\d{2,})/g;
-  for (const rm of masked.matchAll(fileRetryRe)) {
+  for (const rm of fileLevelMasked.matchAll(fileRetryRe)) {
     const n = rm[1] || rm[2];
-    const lineNo = masked.slice(0, rm.index).split("\n").length;
+    const lineNo = offsetToLineNo(rm.index);
     emitFileLevel(
       "FG07",
       "warn",
@@ -629,20 +731,20 @@ export function auditSingleTestFile(repoDir, relFile, options = {}) {
   for (const bs of blockSpanOffsets) {
     if (bs.block.skipped) eraseRange(activeMockBuf, bs.startOff, bs.endOff);
   }
-  const mockMatches = activeMockBuf.join("").match(MOCK_COUNT_RE) || [];
+  const mockCount = countMockOccurrences(activeMockBuf.join(""), language);
   if (blocks.length === 0) {
     const wholeAnalysis = analyzeBlockAssertions({ rawBody: source, maskedBody: masked }, language);
     fileAssertTotal = wholeAnalysis.totalAsserts;
   }
   const effectiveAsserts = Math.max(1, fileAssertTotal);
-  const mockRatio = mockMatches.length / effectiveAsserts;
-  if (mockMatches.length >= 4 && mockRatio > maxMockRatio) {
+  const mockRatio = mockCount / effectiveAsserts;
+  if (mockCount >= 4 && mockRatio > maxMockRatio) {
     emitFileLevel(
       "FG05",
       "warn",
       1,
       path.posix.basename(relFile),
-      `文件 Mock 密度过高（mock=${mockMatches.length}, assertions=${fileAssertTotal}, ratio=${mockRatio.toFixed(2)} > ${maxMockRatio}），易形成假绿测试`
+      `文件 Mock 密度过高（mock=${mockCount}, assertions=${fileAssertTotal}, ratio=${mockRatio.toFixed(2)} > ${maxMockRatio}），易形成假绿测试`
     );
   }
 
@@ -712,5 +814,65 @@ export function auditTestFiles(repoDir, testFiles, options = {}) {
     status: errors > 0 ? "FAIL" : "PASS",
     findings,
     ignoredFindings
+  };
+}
+
+const SARIF_RULES_META = [
+  { id: "FG01", name: "EmptyTestWithoutAssertions", shortDescription: "测试用例缺少真实断言" },
+  { id: "FG02", name: "TautologicalAssertion", shortDescription: "测试用例存在永真或恒等自嗨断言" },
+  { id: "FG03", name: "SwallowedException", shortDescription: "存在空 catch / Promise .catch 吞错或 except: pass" },
+  { id: "FG04", name: "SkippedOrDisabledTest", shortDescription: "测试用例或套件被显式跳过或禁用" },
+  { id: "FG05", name: "ExcessiveMockDensity", shortDescription: "文件 Mock 密度过高，易形成假绿测试" },
+  { id: "FG06", name: "WeakExistenceAssertionsOnly", shortDescription: "仅含弱存在性断言，缺乏真实值契约校验" },
+  { id: "FG07", name: "HardWaitOrExcessiveRetries", shortDescription: "使用硬等待或高重试次数掩盖并发竞态" }
+];
+
+/**
+ * 将 auditTestFiles 结果序列化为合规的 SARIF 2.1.0 日志对象
+ * @param {ReturnType<typeof auditTestFiles>} report 审计报告
+ * @param {{ toolVersion?: string }} [options] 选项
+ */
+export function formatAuditReportAsSarif(report, options = {}) {
+  const version = options.toolVersion || "3.1.0";
+  return {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "test-catalog",
+            version,
+            informationUri: "https://github.com/6Riemann9/test-catalog",
+            rules: SARIF_RULES_META.map((r) => ({
+              id: r.id,
+              name: r.name,
+              shortDescription: { text: r.shortDescription }
+            }))
+          }
+        },
+        results: (report.findings || []).map((f) => ({
+          ruleId: f.rule,
+          level: f.severity === "error" ? "error" : "warning",
+          message: { text: `${f.testName ? `[${f.testName}] ` : ""}${f.message}` },
+          locations: [
+            {
+              physicalLocation: {
+                artifactLocation: {
+                  uri: String(f.file || "").replace(/\\/g, "/")
+                },
+                region: {
+                  startLine: Math.max(1, Number(f.line || 1))
+                }
+              }
+            }
+          ],
+          properties: {
+            supportTier: f.supportTier,
+            testName: f.testName
+          }
+        }))
+      }
+    ]
   };
 }

@@ -8,7 +8,7 @@ import path from "node:path";
 import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { detectRepoAssets, getCachedRepoFiles } from "./lib/repo-detect.mjs";
-import { auditTestFiles } from "./lib/test-auditor.mjs";
+import { auditTestFiles, formatAuditReportAsSarif } from "./lib/test-auditor.mjs";
 import { expandTargetPaths, selectTestsForRepo } from "./lib/test-selector.mjs";
 
 function parseArgs(argv) {
@@ -20,14 +20,22 @@ function parseArgs(argv) {
     config: null,
     strict: false,
     tier2Strict: false,
-    json: false
+    json: false,
+    format: "text"
   };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === "--strict") args.strict = true;
     else if (token === "--tier2-strict") args.tier2Strict = true;
-    else if (token === "--json") args.json = true;
-    else if (token === "--repo") {
+    else if (token === "--json") {
+      args.json = true;
+      args.format = "json";
+    } else if (token === "--format") {
+      args.format = readFlagValue(argv, i, "--format").toLowerCase();
+      i += 1;
+    } else if (token.startsWith("--format=")) {
+      args.format = readInlineFlagValue(token, "--format=").toLowerCase();
+    } else if (token === "--repo") {
       args.repo = readFlagValue(argv, i, "--repo");
       i += 1;
     } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
@@ -49,13 +57,17 @@ function parseArgs(argv) {
     } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
     else if (token === "-h" || token === "--help") {
       console.log(
-        "Usage: node audit-tests.mjs --repo <dir> [--target <csvPaths>] [--changed <csvPaths>] [--base <gitRef>] [--config <json>] [--strict] [--tier2-strict] [--json]"
+        "Usage: node audit-tests.mjs --repo <dir> [--target <csvPaths>] [--changed <csvPaths>] [--base <gitRef>] [--config <json>] [--strict] [--tier2-strict] [--json] [--format <text|json|sarif>]"
       );
       process.exit(0);
     } else {
       console.error(`Unknown or incomplete argument: ${token}`);
       process.exit(1);
     }
+  }
+  if (!["text", "json", "sarif"].includes(args.format)) {
+    console.error(`Unsupported --format value: ${args.format} (expected text, json, or sarif)`);
+    process.exit(1);
   }
   args.repo = path.resolve(args.repo);
   return args;
@@ -122,7 +134,9 @@ function main() {
     report.warning = "未匹配到与目标关联的测试文件，请核查是否缺少测试覆盖。";
   }
 
-  if (args.json) {
+  if (args.format === "sarif") {
+    console.log(JSON.stringify(formatAuditReportAsSarif(report), null, 2));
+  } else if (args.format === "json" || args.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(

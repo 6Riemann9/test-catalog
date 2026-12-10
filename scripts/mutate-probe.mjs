@@ -6,7 +6,7 @@
 
 import path from "node:path";
 import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
-import { runMutationProbe } from "./lib/mutation-engine.mjs";
+import { runMutationProbeAsync } from "./lib/mutation-engine.mjs";
 
 function parseArgs(argv) {
   const args = {
@@ -21,12 +21,14 @@ function parseArgs(argv) {
     timeoutMs: undefined,
     config: null,
     run: false,
+    bail: false,
     json: false
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === "--run") args.run = true;
+    else if (token === "--bail") args.bail = true;
     else if (token === "--git-diff") args.gitDiff = true;
     else if (token === "--json") args.json = true;
     else if (token === "--repo") {
@@ -70,7 +72,7 @@ function parseArgs(argv) {
     } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
     else if (token === "-h" || token === "--help") {
       console.log(
-        "Usage: node mutate-probe.mjs --target <sourceFile> [--repo <dir>] [--cmd <testCmd>] [--lines 10-50] [--git-diff] [--max-mutants 15] [--min-score 60] [--timeout-ms <ms>] [--config <json>] [--run] [--json]"
+        "Usage: node mutate-probe.mjs --target <sourceFile> [--repo <dir>] [--cmd <testCmd> (auto-resolved if omitted)] [--lines 10-50] [--git-diff] [--max-mutants 15] [--min-score 60] [--timeout-ms <ms>] [--bail] [--config <json>] [--run] [--json]"
       );
       process.exit(0);
     } else {
@@ -100,9 +102,9 @@ function parseArgs(argv) {
   return args;
 }
 
-function main() {
+async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const result = runMutationProbe({
+  const result = await runMutationProbeAsync({
     repoDir: args.repo,
     targetPath: args.target,
     cmd: args.cmd,
@@ -113,6 +115,7 @@ function main() {
     minScore: args.minScore,
     timeoutMs: args.timeoutMs,
     configPath: args.config,
+    bail: args.bail,
     run: args.run
   });
 
@@ -128,9 +131,19 @@ function main() {
     }
   } else {
     const scoreText = result.mutationScore === null ? "N/A" : `${result.mutationScore}%`;
+    const flagsText = [
+      result.cmdAutoResolved ? "autoCmd" : "",
+      result.bailedEarly ? "bailedEarly" : "",
+      result.allCompileError ? "allCompileError" : ""
+    ]
+      .filter(Boolean)
+      .join(",");
     console.log(
-      `[mutate-probe] status=${result.status}, target=${result.target}, score=${scoreText} (min=${result.minScore}%), killed=${result.killed}, timeout=${result.timeout}, survived=${result.survived}, compileErr=${result.compileErrors}, restored=${result.restoredVerified}`
+      `[mutate-probe] status=${result.status}, target=${result.target}, score=${scoreText} (min=${result.minScore}%), killed=${result.killed}, timeout=${result.timeout}, survived=${result.survived}, compileErr=${result.compileErrors}, restored=${result.restoredVerified}${flagsText ? `, flags=${flagsText}` : ""}`
     );
+    if (result.allCompileError) {
+      console.warn("[mutate-probe] WARN: 全部变异体均触发 COMPILE_ERROR，无有效变异得分，强制判 FAIL。");
+    }
     if (result.status === "BASELINE_FAILED" && result.baselineOutput) {
       console.log(`  [BASELINE_OUTPUT] ${result.baselineOutput.split(/\r?\n/).slice(0, 6).join(" | ")}`);
     }
@@ -146,9 +159,7 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (err) {
+main().catch((err) => {
   console.error(`[mutate-probe] 错误: ${err?.message || err}`);
   process.exit(1);
-}
+});

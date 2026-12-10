@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverMutants, runMutationProbe } from "../scripts/lib/mutation-engine.mjs";
+import { discoverMutants, runMutationProbe, runMutationProbeAsync } from "../scripts/lib/mutation-engine.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -851,6 +851,188 @@ test("v3.0 八轮盲审回归：Runtime Error: expected 判 KILLED、direct 路�
       process.platform === "win32" ? "vendor\\bin\\infection.bat" : "vendor/bin/infection"
     );
     expectHint((d) => fs.writeFileSync(path.join(d, "Gemfile"), "source 'https://rubygems.org'\n"), "bundle exec mutant");
+  } finally {
+    if (recordedGrandPid) {
+      try {
+        process.kill(recordedGrandPid, "SIGKILL");
+      } catch (killErr) {
+        if (killErr?.code !== "ESRCH") throw killErr;
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+  }
+});
+
+test("v3.1 变异探针回归：UNARY_NEGATE/ARITH_OP_FLIP/紧贴比较符、异步执行与进程树超时清理、自动推导 --cmd、--bail 早停与全编译报错拦截", async () => {
+  const tmp = makeTmpDir("tc-mut-v31-");
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let recordedGrandPid = null;
+
+  try {
+    // 1. 新算子与误报隔离：UNARY_NEGATE、ARITH_OP_FLIP、紧贴 i<n/a>b，同时屏蔽 TSX <div>、泛型 Array<string>、TS non-null x! 与字符串 "a" + "b"
+    const opSrc = [
+      "export function demo(flag: boolean, x: number | null, items: Array<string>, n: number) {",
+      "  const ok = !flag;",
+      "  const raw = x! / 2;",
+      "  const sum = raw + 10;",
+      '  const msg = "hi " + "there";',
+      "  const pair = useState<number>(0);",
+      "  for (let i = 0; i<n; i++) { if (items.length>0) break; }",
+      "  return <div>{ok ? sum : msg}</div>;",
+      "}"
+    ].join("\n");
+    const opMutants = discoverMutants(opSrc, "demo.tsx", { maxMutants: 30 });
+    assert.equal(opMutants.some((m) => m.operator === "UNARY_NEGATE" && m.original === "!flag"), true);
+    assert.equal(opMutants.some((m) => m.operator === "UNARY_NEGATE" && m.line === 3), false);
+    assert.equal(opMutants.some((m) => m.operator === "ARITH_OP_FLIP" && m.line === 4 && m.mutated === "-"), true);
+    assert.equal(opMutants.some((m) => m.operator === "ARITH_OP_FLIP" && m.line === 5), false);
+    assert.equal(opMutants.some((m) => m.operator === "STRICT_BOUNDARY" && m.line === 7 && m.original === "<"), true);
+    assert.equal(opMutants.some((m) => m.operator === "STRICT_BOUNDARY" && m.line === 7 && m.original === ">"), true);
+    assert.equal(opMutants.some((m) => m.operator === "STRICT_BOUNDARY" && (m.line === 1 || m.line === 6 || m.line === 8)), false);
+
+    // 2. 构建轻量完整项目以验证：省略 --cmd 自动推导 + runMutationProbeAsync 正常击杀
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "tests"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "package.json"),
+      JSON.stringify({
+        name: "v31-mut",
+        type: "module",
+        scripts: { typecheck: `${JSON.stringify(process.execPath)} -e "process.exit(0)"` }
+      })
+    );
+    fs.writeFileSync(path.join(tmp, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    const mathPath = path.join(tmp, "src", "math.mjs");
+    fs.writeFileSync(
+      mathPath,
+      [
+        "export function addIfValid(a, b, disabled) {",
+        "  if (!disabled && a > 0) return a + b;",
+        "  return 0;",
+        "}",
+        ""
+      ].join("\n")
+    );
+    fs.writeFileSync(
+      path.join(tmp, "tests", "math.test.mjs"),
+      [
+        "// @covers src/math.mjs",
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { addIfValid } from "../src/math.mjs";',
+        'test("addIfValid", () => {',
+        "  assert.equal(addIfValid(5, 3, false), 8);",
+        "  assert.equal(addIfValid(5, 3, true), 0);",
+        "  assert.equal(addIfValid(0, 3, false), 0);",
+        "});"
+      ].join("\n")
+    );
+
+    const autoRes = await runMutationProbeAsync({
+      repoDir: tmp,
+      targetPath: "src/math.mjs",
+      minScore: 90,
+      run: true
+    });
+    assert.equal(autoRes.cmdAutoResolved, true);
+    assert.equal(autoRes.status, "PASS");
+    assert.equal(autoRes.mutationScore, 100);
+    assert.equal(autoRes.restoredVerified, true);
+
+    // 3. runMutationProbeAsync 超时清理孙子进程树
+    const timeoutTarget = path.join(tmp, "src", "spin.mjs");
+    fs.writeFileSync(timeoutTarget, "export const check = (n) => n > 0;\n");
+    const grandPidFile = path.join(tmp, "async-grand.pid");
+    const asyncTimeoutRunner = path.join(tmp, "async-timeout-runner.mjs");
+    fs.writeFileSync(
+      asyncTimeoutRunner,
+      [
+        'import fs from "node:fs";',
+        'import { spawn } from "node:child_process";',
+        'if (fs.readFileSync("src/spin.mjs", "utf8").includes(">=")) {',
+        `  const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });`,
+        `  fs.writeFileSync(${JSON.stringify(grandPidFile)}, String(grand.pid), "utf8");`,
+        "  setInterval(() => {}, 1000);",
+        "}"
+      ].join("\n")
+    );
+    const asyncTimeoutRes = await runMutationProbeAsync({
+      repoDir: tmp,
+      targetPath: "src/spin.mjs",
+      cmd: `"${process.execPath}" "${asyncTimeoutRunner}"`,
+      timeoutMs: 450,
+      minScore: 60,
+      run: true
+    });
+    assert.equal(asyncTimeoutRes.timeout, 1);
+    assert.equal(asyncTimeoutRes.restoredVerified, true);
+    if (fs.existsSync(grandPidFile)) {
+      const waitAtomics = new Int32Array(new SharedArrayBuffer(4));
+      recordedGrandPid = Number(fs.readFileSync(grandPidFile, "utf8").trim());
+      for (let retry = 0; retry < 10 && recordedGrandPid && isPidAlive(recordedGrandPid); retry += 1) {
+        Atomics.wait(waitAtomics, 0, 0, 50);
+      }
+      assert.equal(isPidAlive(recordedGrandPid), false);
+    }
+
+    // 4. --bail 早停：多个变异体均存活且再也不可能达到 minScore=90 时提前终止
+    const bailTarget = path.join(tmp, "src", "multi.mjs");
+    fs.writeFileSync(
+      bailTarget,
+      [
+        "export const f1 = (x) => x > 1;",
+        "export const f2 = (x) => x > 2;",
+        "export const f3 = (x) => x > 3;",
+        "export const f4 = (x) => x > 4;",
+        "export const f5 = (x) => x > 5;"
+      ].join("\n")
+    );
+    const noopRunner = path.join(tmp, "noop.mjs");
+    fs.writeFileSync(noopRunner, "process.exit(0);\n");
+    const bailRes = await runMutationProbeAsync({
+      repoDir: tmp,
+      targetPath: "src/multi.mjs",
+      cmd: `"${process.execPath}" "${noopRunner}"`,
+      minScore: 90,
+      bail: true,
+      run: true
+    });
+    assert.equal(bailRes.bailedEarly, true);
+    assert.equal(bailRes.totalMutants < 5, true);
+    assert.equal(bailRes.status, "FAIL");
+    assert.equal(bailRes.failureReason, "BAILED_EARLY");
+
+    // 5. 全员 COMPILE_ERROR 且 minScore=0：按选项 A 仍兼容 status="FAIL"/mutationScore=0/exitCode=1，并带 allCompileError=true 堵住假绿
+    const compileOnlyRunner = path.join(tmp, "all-ce.mjs");
+    fs.writeFileSync(
+      compileOnlyRunner,
+      [
+        'import fs from "node:fs";',
+        'if (fs.readFileSync("src/spin.mjs", "utf8").includes(">=")) {',
+        '  console.error("SyntaxError: Unexpected token \'}\'");',
+        "  process.exit(1);",
+        "}"
+      ].join("\n")
+    );
+    const ceRes = await runMutationProbeAsync({
+      repoDir: tmp,
+      targetPath: "src/spin.mjs",
+      cmd: `"${process.execPath}" "${compileOnlyRunner}"`,
+      minScore: 0,
+      run: true
+    });
+    assert.equal(ceRes.status, "FAIL");
+    assert.equal(ceRes.exitCode, 1);
+    assert.equal(ceRes.mutationScore, 0);
+    assert.equal(ceRes.allCompileError, true);
+    assert.equal(ceRes.failureReason, "ALL_COMPILE_ERROR");
   } finally {
     if (recordedGrandPid) {
       try {

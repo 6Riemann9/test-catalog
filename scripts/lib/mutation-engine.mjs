@@ -7,16 +7,18 @@
  * - 内存快照 + os.tmpdir 应急备份 + Windows 文件锁重试写回 + SIGINT/SIGTERM 信号恢复 + 字节级还原校验
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createCleanTestEnv } from "./cli-args.mjs";
 import { maskCommentsAndStrings } from "./code-lexer.mjs";
 import { loadProjectConfig } from "./config-loader.mjs";
 import { detectLanguageFamily, inferFallbackNativeMutationTool } from "./language-registry.mjs";
-import { detectRepoAssets, tryExecFile } from "./repo-detect.mjs";
+import { detectRepoAssets, getCachedRepoFiles, tryExecFile } from "./repo-detect.mjs";
 import { globMatch } from "./test-auditor.mjs";
+import { selectTestsForRepo } from "./test-selector.mjs";
 import { buildLineStarts, offsetToLine } from "./text-lines.mjs";
 
 const SKIP_LINE_RE =
@@ -291,6 +293,19 @@ export function discoverMutants(source, relPath, options = {}) {
     }
   }
 
+  // Priority 3: 一元逻辑非 !expr -> expr（跳过 != / !==、TS 后缀断言 x!、Rust 宏 println!、Ruby 方法 save! 与 #![attr]）
+  if (language !== "python") {
+    const unaryBangRe = /(?<![A-Za-z0-9_$)\].!#?"'`])!(?:([A-Za-z_$][A-Za-z0-9_$]*)|(\())/g;
+    for (const m of masked.matchAll(unaryBangRe)) {
+      if (m[1]) {
+        const orig = `!${m[1]}`;
+        tryPush(3, "UNARY_NEGATE", m.index, m.index + orig.length, orig, m[1]);
+      } else if (m[2]) {
+        tryPush(3, "UNARY_NEGATE", m.index, m.index + 2, "!(", "(");
+      }
+    }
+  }
+
   // Priority 4: 布尔字面量 true/false (Python True/False；排除属性访问与 Ruby Symbol :true / :false)
   if (language === "python") {
     for (const m of masked.matchAll(/(?<![.:])\b(True|False)\b/g)) {
@@ -304,7 +319,7 @@ export function discoverMutants(source, relPath, options = {}) {
     }
   }
 
-  // Priority 5: 安全空白包围的严格比较符 > / <（仅拦截泛型尖括号/C++ 模板，绝不误跳 check(a < MAX, b > 0) 或 `=> n > 0`）
+  // Priority 5: 严格比较符 > / <（空白包围 + 安全紧贴如 i<n/a>b/arr.length>0，严格避开泛型/JSX/箭头/移位）
   for (const m of masked.matchAll(/([ \t])(>|<)([ \t])/g)) {
     const opPos = m.index + m[1].length;
     const orig = m[2];
@@ -314,6 +329,49 @@ export function discoverMutants(source, relPath, options = {}) {
       continue;
     }
     tryPush(5, "STRICT_BOUNDARY", opPos, opPos + 1, orig, orig === ">" ? ">=" : "<=");
+  }
+  for (const m of masked.matchAll(/([A-Za-z0-9_$)\]])(>|<)(?![=<>])([A-Za-z0-9_$\(]|-\d)/g)) {
+    const opPos = m.index + 1;
+    const orig = m[2];
+    const line = offsetToLine(lineStarts, opPos);
+    const maskedLine = maskedLines[line - 1] || "";
+    if (/\btemplate\s*<|::\s*<|\b(?:extends|implements)\s+[^\n]*[<>]/.test(maskedLine)) {
+      continue;
+    }
+    const lineStartOff = lineStarts[line - 1] ?? 0;
+    const lineEndOff = lineStarts[line] ?? masked.length;
+    if (orig === "<") {
+      const leftPrefix = masked.slice(lineStartOff, opPos);
+      const leftIdent = /([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(leftPrefix)?.[1] || "";
+      if (leftIdent && /^[A-Z]/.test(leftIdent) && !/^[A-Z0-9_]+$/.test(leftIdent)) continue;
+      if (/^\s*[A-Za-z_$][A-Za-z0-9_$.[\]]*(?:\s*,\s*[A-Za-z_$][A-Za-z0-9_$.[\]]*)*\s*>/.test(masked.slice(opPos + 1, lineEndOff))) {
+        continue;
+      }
+    } else {
+      const beforeOnLine = masked.slice(lineStartOff, opPos);
+      if (/<[A-Za-z_/][A-Za-z0-9_$.[\],\s]*$/.test(beforeOnLine)) continue;
+    }
+    tryPush(5, "STRICT_BOUNDARY", opPos, opPos + 1, orig, orig === ">" ? ">=" : "<=");
+  }
+
+  // Priority 5: 空白包围的二元算术 + / -（排除字符串字面量拼接与一元正负号）
+  for (const m of masked.matchAll(/([ \t])(\+|-)([ \t])/g)) {
+    const opPos = m.index + m[1].length;
+    const orig = m[2];
+    const line = offsetToLine(lineStarts, opPos);
+    const lineStartOff = lineStarts[line - 1] ?? 0;
+    const lineEndOff = lineStarts[line] ?? source.length;
+    let lPos = m.index - 1;
+    while (lPos >= lineStartOff && (source[lPos] === " " || source[lPos] === "\t")) lPos -= 1;
+    let rPos = opPos + 1;
+    while (rPos < lineEndOff && (source[rPos] === " " || source[rPos] === "\t")) rPos += 1;
+    if (lPos < lineStartOff || rPos >= lineEndOff) continue;
+    if (!/[A-Za-z0-9_$)\]]/.test(source[lPos]) || !/[A-Za-z0-9_$(]/.test(source[rPos])) continue;
+    const leftSlice = masked.slice(lineStartOff, lPos + 1);
+    if (/\b(?:return|case|throw|yield|await|typeof|delete|void|in|of|else)$/.test(leftSlice)) {
+      continue;
+    }
+    tryPush(5, "ARITH_OP_FLIP", opPos, opPos + 1, orig, orig === "+" ? "-" : "+");
   }
 
   if (candidates.length <= maxMutants) {
@@ -506,6 +564,91 @@ function runCommandWithTimeout(cmd, cwd, timeoutMs, cleanEnv) {
   };
 }
 
+function killProcessTree(child) {
+  if (!child?.pid) return;
+  if (process.platform === "win32") {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true
+      });
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // 忽略进程已退出的错误
+      }
+    }
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // 忽略进程已退出的错误
+      }
+    }
+  }
+}
+
+function runCommandWithTimeoutAsync(cmd, cwd, timeoutMs, cleanEnv) {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const direct = parseSimpleDirectCommand(cmd);
+    let timedOut = false;
+    let settled = false;
+    let out = "";
+
+    const spawnOpts = {
+      cwd,
+      env: cleanEnv,
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"]
+    };
+    const child = direct
+      ? spawn(direct.bin, direct.args, { ...spawnOpts, shell: false })
+      : spawn(cmd, { ...spawnOpts, shell: true });
+
+    let killGraceTimer = null;
+    const settle = (status, extraErr = "") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      if (extraErr) out += extraErr;
+      resolve({
+        status: timedOut ? null : status,
+        timedOut,
+        durationMs: Date.now() - startedAt,
+        combinedOutput: out
+      });
+    };
+
+    const appendOut = (chunk) => {
+      if (out.length < 1024 * 1024) {
+        out += chunk.toString("utf8");
+      }
+    };
+    child.stdout?.on("data", appendOut);
+    child.stderr?.on("data", appendOut);
+
+    const effectiveWaitMs = Math.max(100, Number(timeoutMs) || 10000);
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      killGraceTimer = setTimeout(() => settle(null), 400);
+      killGraceTimer.unref?.();
+    }, effectiveWaitMs);
+
+    child.on("close", (code) => settle(code));
+    child.on("error", (err) => settle(1, String(err?.message || err)));
+  });
+}
+
 function applySingleMutant(originalText, mutant) {
   return (
     originalText.slice(0, mutant.start) +
@@ -514,10 +657,41 @@ function applySingleMutant(originalText, mutant) {
   );
 }
 
-/**
- * 执行微变异探针分析（支持干跑预览或原子改写-验证-字节还原实跑）
- */
-export function runMutationProbe(options) {
+function tryResolveMutationCommand(absRepo, relTarget, options, projectCfg, recon) {
+  if (options.cmd && String(options.cmd).trim()) {
+    return { cmd: String(options.cmd).trim(), cmdAutoResolved: false };
+  }
+  const selected = selectTestsForRepo(absRepo, {
+    tier: "T0",
+    target: relTarget,
+    configPath: options.configPath || null,
+    projectConfig: projectCfg,
+    recon,
+    precomputedFiles: getCachedRepoFiles(recon),
+    directOnly: true
+  });
+  const commands = selected.suggestedCommands.map((c) => String(c || "").trim()).filter(Boolean);
+  const isPureStaticCmd = (cmd) =>
+    /(?:^|\s)(?:tsc|mypy|pyright|eslint|ruff|prettier|cargo\s+check|cargo\s+clippy|go\s+vet|flutter\s+analyze)\b|\bnpm\s+run\s+(?:typecheck|check-types|lint)\b|\b(?:pnpm|yarn|bun)\s+(?:run\s+)?(?:typecheck|check-types|lint)\b/i.test(
+      cmd
+    ) && !/--test|\b(?:vitest|jest|pytest|mocha|ava|go\s+test|cargo\s+test|dotnet\s+test|phpunit|rspec|playwright|cypress)\b/i.test(cmd);
+
+  const unitFiles = selected.selectedUnitTests.map((t) => t.file);
+  const unitTestCmd = commands.find((c) => !isPureStaticCmd(c) && unitFiles.some((u) => c.includes(u)));
+  const testCmd = unitTestCmd || commands.find((c) => !isPureStaticCmd(c));
+  const candidate =
+    testCmd ||
+    commands[0] ||
+    recon.suggestedCommands?.t0Unit ||
+    recon.suggestedCommands?.t1 ||
+    null;
+  return {
+    cmd: candidate ? String(candidate).trim() : null,
+    cmdAutoResolved: Boolean(candidate && String(candidate).trim())
+  };
+}
+
+function prepareMutationContext(options) {
   const rawAbsRepo = path.resolve(options.repoDir || process.cwd());
   const absRepo = fs.existsSync(rawAbsRepo) ? fs.realpathSync.native(rawAbsRepo) : rawAbsRepo;
   const rawAbsTarget = path.isAbsolute(options.targetPath)
@@ -568,23 +742,26 @@ export function runMutationProbe(options) {
 
   if (projectCfg.mutation.excludePaths.some((pat) => globMatch(relTarget, pat))) {
     return {
-      mode: options.run ? "run" : "dry-run",
-      repo: recon.repoDir,
-      target: relTarget,
-      cmd: options.cmd || null,
-      totalMutants: 0,
-      killed: 0,
-      timeout: 0,
-      survived: 0,
-      compileErrors: 0,
-      mutationScore: null,
-      minScore,
-      restoredVerified: true,
-      recommendedNativeTool,
-      mutants: [],
-      results: [],
-      status: "EXCLUDED",
-      exitCode: 0
+      earlyReport: {
+        mode: options.run ? "run" : "dry-run",
+        repo: recon.repoDir,
+        target: relTarget,
+        cmd: options.cmd || null,
+        cmdAutoResolved: false,
+        totalMutants: 0,
+        killed: 0,
+        timeout: 0,
+        survived: 0,
+        compileErrors: 0,
+        mutationScore: null,
+        minScore,
+        restoredVerified: true,
+        recommendedNativeTool,
+        mutants: [],
+        results: [],
+        status: "EXCLUDED",
+        exitCode: 0
+      }
     };
   }
 
@@ -597,29 +774,28 @@ export function runMutationProbe(options) {
     const originalText = fs.readFileSync(absTarget, "utf8");
     const mutants = discoverMutants(originalText, relTarget, { maxMutants, lineRanges });
     return {
-      mode: "dry-run",
-      repo: recon.repoDir,
-      target: relTarget,
-      cmd: options.cmd || null,
-      totalMutants: mutants.length,
-      mutants: mutants.map(({ start: _s, end: _e, ...rest }) => rest),
-      recommendedNativeTool,
-      status: "DRY_RUN",
-      exitCode: 0
+      earlyReport: {
+        mode: "dry-run",
+        repo: recon.repoDir,
+        target: relTarget,
+        cmd: options.cmd || null,
+        cmdAutoResolved: false,
+        totalMutants: mutants.length,
+        mutants: mutants.map(({ start: _s, end: _e, ...rest }) => rest),
+        recommendedNativeTool,
+        status: "DRY_RUN",
+        exitCode: 0
+      }
     };
   }
 
-  if (!options.cmd || !String(options.cmd).trim()) {
-    throw new Error("Missing --cmd <testCommand> when running mutation probe with --run.");
-  }
+  const resolvedCmd = tryResolveMutationCommand(absRepo, relTarget, options, projectCfg, recon);
+  const cleanEnv = createCleanTestEnv();
 
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.NODE_TEST_CONTEXT;
-
-  // 1. 先加目标文件互斥锁，再读原文与跑基线，消除 TOCTOU 并发篡改窗口
   const lockKey = process.platform === "win32" ? absTarget.toLowerCase() : absTarget;
   const lockHash = crypto.createHash("sha1").update(lockKey).digest("hex").slice(0, 12);
   const lockPath = path.join(os.tmpdir(), `tc-mutate-${lockHash}.lock`);
+
   const acquireLock = () => {
     const tmpLock = path.join(
       os.tmpdir(),
@@ -630,7 +806,6 @@ export function runMutationProbe(options) {
       try {
         fs.writeFileSync(tmpLock, JSON.stringify({ pid: process.pid, ts: Date.now() }));
         try {
-          // 优先原子硬链接占位（锁文件出现时内容已完整就绪，零空文件竞态）
           fs.linkSync(tmpLock, lockPath);
           acquired = true;
           return;
@@ -674,7 +849,6 @@ export function runMutationProbe(options) {
               process.kill(info.pid, 0);
               alive = true;
             } catch (killErr) {
-              // 跨权限存活进程返回 EPERM 同样表示进程仍在运行，仅 ESRCH 视为已退出
               alive = killErr?.code === "EPERM";
             }
           }
@@ -704,123 +878,270 @@ export function runMutationProbe(options) {
 
   const releaseLock = () => {
     try {
+      if (!fs.existsSync(lockPath)) return;
+      const raw = fs.readFileSync(lockPath, "utf8");
+      if (raw.trim()) {
+        try {
+          const info = JSON.parse(raw);
+          if (info && info.pid !== undefined && info.pid !== process.pid) {
+            return;
+          }
+        } catch {
+          // 锁文件内容损坏时允许当前收尾清理
+        }
+      }
       fs.rmSync(lockPath, { force: true });
     } catch {
       // 忽略清理锁异常
     }
   };
 
-  acquireLock();
+  return {
+    earlyReport: null,
+    absRepo,
+    absTarget,
+    relTarget,
+    recon,
+    maxMutants,
+    minScore,
+    configuredTimeout,
+    lineRanges,
+    recommendedNativeTool,
+    cmd: resolvedCmd.cmd,
+    cmdAutoResolved: resolvedCmd.cmdAutoResolved,
+    bail: Boolean(options.bail),
+    cleanEnv,
+    acquireLock,
+    releaseLock
+  };
+}
+
+function classifyMutantOutcome(execRes) {
+  if (execRes.timedOut) return "TIMEOUT";
+  if (execRes.status === 0) return "SURVIVED";
+  if (isCompileErrorOutput(execRes.combinedOutput)) return "COMPILE_ERROR";
+  return "KILLED";
+}
+
+function shouldBailEarly(results, totalPlanned, minScore) {
+  const remaining = totalPlanned - results.length;
+  if (remaining <= 0) return false;
+  let killed = 0;
+  let timeout = 0;
+  let survived = 0;
+  for (const r of results) {
+    if (r.outcome === "KILLED") killed += 1;
+    else if (r.outcome === "TIMEOUT") timeout += 1;
+    else if (r.outcome === "SURVIVED") survived += 1;
+  }
+  const effectiveNow = killed + timeout + survived;
+  const maxPossibleDenominator = effectiveNow + remaining;
+  if (maxPossibleDenominator === 0) return false;
+  const bestPossibleScore = ((killed + timeout + remaining) / maxPossibleDenominator) * 100;
+  return bestPossibleScore < minScore;
+}
+
+function finalizeMutationReport(ctx, baselineDurationMs, effectiveTimeoutMs, results, restoredVerified, bailedEarly) {
+  const killed = results.filter((r) => r.outcome === "KILLED").length;
+  const timeout = results.filter((r) => r.outcome === "TIMEOUT").length;
+  const survived = results.filter((r) => r.outcome === "SURVIVED").length;
+  const compileErrors = results.filter((r) => r.outcome === "COMPILE_ERROR").length;
+  const effectiveTotal = killed + timeout + survived;
+  const allCompileError = effectiveTotal === 0 && compileErrors > 0;
+  const mutationScore =
+    effectiveTotal === 0
+      ? 0
+      : Number((((killed + timeout) / effectiveTotal) * 100).toFixed(1));
+
+  // 选项 A（100% 向下兼容 + 堵漏）：全编译报错仍维持 status="FAIL"/mutationScore=0/exitCode=1，并附加 allCompileError 标记且禁止 minScore=0 假绿通过
+  const passed = restoredVerified && !allCompileError && mutationScore >= ctx.minScore;
+  let failureReason = null;
+  if (!restoredVerified) failureReason = "RESTORE_FAILED";
+  else if (allCompileError) failureReason = "ALL_COMPILE_ERROR";
+  else if (!passed) failureReason = bailedEarly ? "BAILED_EARLY" : "LOW_MUTATION_SCORE";
+
+  return {
+    mode: "run",
+    repo: ctx.recon.repoDir,
+    target: ctx.relTarget,
+    cmd: ctx.cmd,
+    cmdAutoResolved: ctx.cmdAutoResolved,
+    baselineMs: baselineDurationMs,
+    timeoutMs: effectiveTimeoutMs,
+    totalMutants: results.length,
+    killed,
+    timeout,
+    survived,
+    compileErrors,
+    allCompileError,
+    bailedEarly,
+    failureReason,
+    mutationScore,
+    minScore: ctx.minScore,
+    restoredVerified,
+    recommendedNativeTool: ctx.recommendedNativeTool,
+    results,
+    status: passed ? "PASS" : "FAIL",
+    exitCode: passed ? 0 : 1
+  };
+}
+
+function prepareBaselineAndMutants(ctx, options) {
+  let lineRanges = ctx.lineRanges;
+  if (!lineRanges && options.gitDiff) {
+    lineRanges = extractGitDiffChangedLines(ctx.absRepo, ctx.relTarget, options.base || "HEAD");
+  }
+  const originalBuf = fs.readFileSync(ctx.absTarget);
+  const originalText = originalBuf.toString("utf8");
+  const mutants = discoverMutants(originalText, ctx.relTarget, {
+    maxMutants: ctx.maxMutants,
+    lineRanges
+  });
+  return { originalBuf, originalText, mutants };
+}
+
+function buildNoMutantsReport(ctx) {
+  const passedZero = ctx.minScore === 0;
+  return {
+    mode: "run",
+    repo: ctx.recon.repoDir,
+    target: ctx.relTarget,
+    cmd: ctx.cmd,
+    cmdAutoResolved: ctx.cmdAutoResolved,
+    baselineMs: 0,
+    timeoutMs: ctx.configuredTimeout || 0,
+    totalMutants: 0,
+    killed: 0,
+    timeout: 0,
+    survived: 0,
+    compileErrors: 0,
+    allCompileError: false,
+    bailedEarly: false,
+    mutationScore: null,
+    minScore: ctx.minScore,
+    restoredVerified: true,
+    recommendedNativeTool: ctx.recommendedNativeTool,
+    results: [],
+    status: "NO_MUTANTS",
+    exitCode: passedZero ? 0 : 1
+  };
+}
+
+function buildBaselineFailedReport(ctx, baseline, mutantsCount) {
+  return {
+    mode: "run",
+    repo: ctx.recon.repoDir,
+    target: ctx.relTarget,
+    cmd: ctx.cmd,
+    cmdAutoResolved: ctx.cmdAutoResolved,
+    baselineMs: baseline.durationMs,
+    baselineOutput: baseline.combinedOutput.trim().slice(0, 1000),
+    totalMutants: mutantsCount,
+    killed: 0,
+    timeout: 0,
+    survived: 0,
+    compileErrors: 0,
+    allCompileError: false,
+    bailedEarly: false,
+    mutationScore: 0,
+    minScore: ctx.minScore,
+    restoredVerified: true,
+    recommendedNativeTool: ctx.recommendedNativeTool,
+    results: [],
+    status: "BASELINE_FAILED",
+    exitCode: 2
+  };
+}
+
+function setupBackupAndSignals(absTarget, originalBuf, releaseLock) {
+  const backupPath = path.join(
+    os.tmpdir(),
+    `tc-mutate-backup-${process.pid}-${crypto.randomBytes(4).toString("hex")}.bak`
+  );
+  fs.writeFileSync(backupPath, originalBuf);
+
+  let restoreFailed = false;
+  const restoreOrigin = () => {
+    try {
+      const current = fs.readFileSync(absTarget);
+      if (Buffer.compare(current, originalBuf) !== 0) {
+        writeBufferSafely(absTarget, originalBuf);
+      }
+    } catch {
+      try {
+        writeBufferSafely(absTarget, originalBuf);
+      } catch (restoreErr) {
+        restoreFailed = true;
+        process.stderr.write(
+          `[CRITICAL] Failed to restore ${absTarget}: ${restoreErr?.message || restoreErr}; backup preserved at: ${backupPath}\n`
+        );
+        throw restoreErr;
+      }
+    }
+  };
+
+  const onSignal = (sig) => {
+    try {
+      restoreOrigin();
+    } finally {
+      releaseLock();
+      if (!restoreFailed) {
+        try {
+          fs.rmSync(backupPath, { force: true });
+        } catch {
+          // 忽略临时备份清理异常
+        }
+      }
+    }
+    process.exit(sig === "SIGINT" ? 130 : 143);
+  };
+
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  const cleanup = () => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    if (!restoreFailed) {
+      try {
+        fs.rmSync(backupPath, { force: true });
+      } catch {
+        // 忽略删除临时文件残余错误
+      }
+    }
+  };
+
+  return { restoreOrigin, cleanup };
+}
+
+/**
+ * 执行微变异探针分析（同步版，保留 100% 既有 API 兼容性）
+ */
+export function runMutationProbe(options) {
+  const ctx = prepareMutationContext(options);
+  if (ctx.earlyReport) return ctx.earlyReport;
+
+  ctx.acquireLock();
   try {
-    if (!lineRanges && options.gitDiff) {
-      lineRanges = extractGitDiffChangedLines(absRepo, relTarget, options.base || "HEAD");
+    const { originalBuf, originalText, mutants } = prepareBaselineAndMutants(ctx, options);
+    if (mutants.length === 0) return buildNoMutantsReport(ctx);
+    if (!ctx.cmd) {
+      throw new Error("Missing --cmd <testCommand> when running mutation probe with --run.");
     }
 
-    const originalBuf = fs.readFileSync(absTarget);
-    const originalText = originalBuf.toString("utf8");
-    const mutants = discoverMutants(originalText, relTarget, { maxMutants, lineRanges });
-
-    // 若未发现任何变异体，绝不给出 100 分 PASS 假绿，明确标为 NO_MUTANTS
-    if (mutants.length === 0) {
-      const passedZero = minScore === 0;
-      return {
-        mode: "run",
-        repo: recon.repoDir,
-        target: relTarget,
-        cmd: options.cmd,
-        baselineMs: 0,
-        timeoutMs: configuredTimeout || 0,
-        totalMutants: 0,
-        killed: 0,
-        timeout: 0,
-        survived: 0,
-        compileErrors: 0,
-        mutationScore: null,
-        minScore,
-        restoredVerified: true,
-        recommendedNativeTool,
-        results: [],
-        status: "NO_MUTANTS",
-        exitCode: passedZero ? 0 : 1
-      };
-    }
-
-    // 2. 基线测试校验：放宽基线超时避免并发高负载或短 --timeout-ms 误掐断健康基线
-    const baselineInitTimeout = Math.max(15000, configuredTimeout || 60000);
-    const baseline = runCommandWithTimeout(options.cmd, absRepo, baselineInitTimeout, cleanEnv);
+    const baselineInitTimeout = Math.max(15000, ctx.configuredTimeout || 60000);
+    const baseline = runCommandWithTimeout(ctx.cmd, ctx.absRepo, baselineInitTimeout, ctx.cleanEnv);
     if (baseline.timedOut || baseline.status !== 0) {
-      return {
-        mode: "run",
-        repo: recon.repoDir,
-        target: relTarget,
-        cmd: options.cmd,
-        baselineMs: baseline.durationMs,
-        baselineOutput: baseline.combinedOutput.trim().slice(0, 1000),
-        totalMutants: mutants.length,
-        killed: 0,
-        timeout: 0,
-        survived: 0,
-        compileErrors: 0,
-        mutationScore: 0,
-        minScore,
-        restoredVerified: true,
-        recommendedNativeTool,
-        results: [],
-        status: "BASELINE_FAILED",
-        exitCode: 2
-      };
+      return buildBaselineFailedReport(ctx, baseline, mutants.length);
     }
 
     const effectiveTimeoutMs =
-      configuredTimeout || Math.max(5000, Math.min(60000, baseline.durationMs * 5));
+      ctx.configuredTimeout || Math.max(5000, Math.min(60000, baseline.durationMs * 5));
 
-    const backupPath = path.join(
-      os.tmpdir(),
-      `tc-mutate-backup-${process.pid}-${crypto.randomBytes(4).toString("hex")}.bak`
-    );
-    fs.writeFileSync(backupPath, originalBuf);
-
-    let restoreFailed = false;
-    const restoreOrigin = () => {
-      try {
-        const current = fs.readFileSync(absTarget);
-        if (Buffer.compare(current, originalBuf) !== 0) {
-          writeBufferSafely(absTarget, originalBuf);
-        }
-      } catch {
-        try {
-          writeBufferSafely(absTarget, originalBuf);
-        } catch (restoreErr) {
-          restoreFailed = true;
-          process.stderr.write(
-            `[CRITICAL] Failed to restore ${absTarget}: ${restoreErr?.message || restoreErr}; backup preserved at: ${backupPath}\n`
-          );
-          throw restoreErr;
-        }
-      }
-    };
-
-    const onSignal = (sig) => {
-      try {
-        restoreOrigin();
-      } finally {
-        releaseLock();
-        if (!restoreFailed) {
-          try {
-            fs.rmSync(backupPath, { force: true });
-          } catch {
-            // 清理临时备份异常不影响恢复原文件
-          }
-        }
-      }
-      process.exit(sig === "SIGINT" ? 130 : 143);
-    };
-
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
-
+    const { restoreOrigin, cleanup } = setupBackupAndSignals(ctx.absTarget, originalBuf, ctx.releaseLock);
     const results = [];
     let restoredVerified = false;
+    let bailedEarly = false;
 
     try {
       for (const m of mutants) {
@@ -829,19 +1150,10 @@ export function runMutationProbe(options) {
         let durationMs = 0;
 
         try {
-          writeBufferSafely(absTarget, Buffer.from(mutatedText, "utf8"));
-          const execRes = runCommandWithTimeout(options.cmd, absRepo, effectiveTimeoutMs, cleanEnv);
+          writeBufferSafely(ctx.absTarget, Buffer.from(mutatedText, "utf8"));
+          const execRes = runCommandWithTimeout(ctx.cmd, ctx.absRepo, effectiveTimeoutMs, ctx.cleanEnv);
           durationMs = execRes.durationMs;
-
-          if (execRes.timedOut) {
-            outcome = "TIMEOUT";
-          } else if (execRes.status === 0) {
-            outcome = "SURVIVED";
-          } else if (isCompileErrorOutput(execRes.combinedOutput)) {
-            outcome = "COMPILE_ERROR";
-          } else {
-            outcome = "KILLED";
-          }
+          outcome = classifyMutantOutcome(execRes);
         } finally {
           restoreOrigin();
         }
@@ -855,57 +1167,116 @@ export function runMutationProbe(options) {
           outcome,
           durationMs
         });
+
+        if (ctx.bail && outcome === "SURVIVED" && shouldBailEarly(results, mutants.length, ctx.minScore)) {
+          bailedEarly = true;
+          break;
+        }
       }
     } finally {
       try {
         restoreOrigin();
-        restoredVerified = Buffer.compare(fs.readFileSync(absTarget), originalBuf) === 0;
+        restoredVerified = Buffer.compare(fs.readFileSync(ctx.absTarget), originalBuf) === 0;
       } finally {
-        process.off("SIGINT", onSignal);
-        process.off("SIGTERM", onSignal);
-        if (!restoreFailed) {
-          try {
-            fs.rmSync(backupPath, { force: true });
-          } catch {
-            // 忽略删除临时文件残余错误
-          }
-        }
+        cleanup();
       }
     }
 
-    const killed = results.filter((r) => r.outcome === "KILLED").length;
-    const timeout = results.filter((r) => r.outcome === "TIMEOUT").length;
-    const survived = results.filter((r) => r.outcome === "SURVIVED").length;
-    const compileErrors = results.filter((r) => r.outcome === "COMPILE_ERROR").length;
-    const effectiveTotal = killed + timeout + survived;
-    const mutationScore =
-      effectiveTotal === 0
-        ? 0
-        : Number((((killed + timeout) / effectiveTotal) * 100).toFixed(1));
-
-    const passed = restoredVerified && mutationScore >= minScore;
-
-    return {
-      mode: "run",
-      repo: recon.repoDir,
-      target: relTarget,
-      cmd: options.cmd,
-      baselineMs: baseline.durationMs,
-      timeoutMs: effectiveTimeoutMs,
-      totalMutants: results.length,
-      killed,
-      timeout,
-      survived,
-      compileErrors,
-      mutationScore,
-      minScore,
-      restoredVerified,
-      recommendedNativeTool,
+    return finalizeMutationReport(
+      ctx,
+      baseline.durationMs,
+      effectiveTimeoutMs,
       results,
-      status: passed ? "PASS" : "FAIL",
-      exitCode: passed ? 0 : 1
-    };
+      restoredVerified,
+      bailedEarly
+    );
   } finally {
-    releaseLock();
+    ctx.releaseLock();
+  }
+}
+
+/**
+ * 原生异步微变异探针执行（直接 spawn + 进程树清理，避免每轮派生冗余进程树守卫）
+ */
+export async function runMutationProbeAsync(options) {
+  const ctx = prepareMutationContext(options);
+  if (ctx.earlyReport) return ctx.earlyReport;
+
+  ctx.acquireLock();
+  try {
+    const { originalBuf, originalText, mutants } = prepareBaselineAndMutants(ctx, options);
+    if (mutants.length === 0) return buildNoMutantsReport(ctx);
+    if (!ctx.cmd) {
+      throw new Error("Missing --cmd <testCommand> when running mutation probe with --run.");
+    }
+
+    const baselineInitTimeout = Math.max(15000, ctx.configuredTimeout || 60000);
+    const baseline = await runCommandWithTimeoutAsync(ctx.cmd, ctx.absRepo, baselineInitTimeout, ctx.cleanEnv);
+    if (baseline.timedOut || baseline.status !== 0) {
+      return buildBaselineFailedReport(ctx, baseline, mutants.length);
+    }
+
+    const effectiveTimeoutMs =
+      ctx.configuredTimeout || Math.max(5000, Math.min(60000, baseline.durationMs * 5));
+
+    const { restoreOrigin, cleanup } = setupBackupAndSignals(ctx.absTarget, originalBuf, ctx.releaseLock);
+    const results = [];
+    let restoredVerified = false;
+    let bailedEarly = false;
+
+    try {
+      for (const m of mutants) {
+        const mutatedText = applySingleMutant(originalText, m);
+        let outcome = "KILLED";
+        let durationMs = 0;
+
+        try {
+          writeBufferSafely(ctx.absTarget, Buffer.from(mutatedText, "utf8"));
+          const execRes = await runCommandWithTimeoutAsync(
+            ctx.cmd,
+            ctx.absRepo,
+            effectiveTimeoutMs,
+            ctx.cleanEnv
+          );
+          durationMs = execRes.durationMs;
+          outcome = classifyMutantOutcome(execRes);
+        } finally {
+          restoreOrigin();
+        }
+
+        results.push({
+          id: m.id,
+          operator: m.operator,
+          line: m.line,
+          original: m.original,
+          mutated: m.mutated,
+          outcome,
+          durationMs
+        });
+
+        if (ctx.bail && outcome === "SURVIVED" && shouldBailEarly(results, mutants.length, ctx.minScore)) {
+          bailedEarly = true;
+          break;
+        }
+      }
+    } finally {
+      try {
+        restoreOrigin();
+        restoredVerified = Buffer.compare(fs.readFileSync(ctx.absTarget), originalBuf) === 0;
+      } finally {
+        cleanup();
+      }
+    }
+
+    return finalizeMutationReport(
+      ctx,
+      baseline.durationMs,
+      effectiveTimeoutMs,
+      results,
+      restoredVerified,
+      bailedEarly
+    );
+  } finally {
+    ctx.releaseLock();
   }
 }

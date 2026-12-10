@@ -2,23 +2,24 @@
 /**
  * test-catalog 统一 CLI 入口（bin/test-catalog.mjs）。
  * 支持跨粒度与全生命周期子命令：
- *   recon | doctor | select | audit-tests | mutate | blind-audit | scaffold | sync | validate
+ *   verify | recon | doctor | select | audit-tests | mutate | blind-audit | scaffold | sync | validate
  */
 
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isCliEntry } from "../scripts/lib/text-lines.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const scriptsDir = path.join(rootDir, "scripts");
 
 const COMMAND_MAP = {
+  verify: { script: "verify.mjs", fixedArgs: [], desc: "一键复合门禁：单次侦察串联选测执行、假绿审计与可选微变异" },
   recon: { script: "scaffold-catalog.mjs", fixedArgs: ["--json"], desc: "只读盘点目标仓库技术栈与测试资产 (JSON)" },
   doctor: { script: "doctor.mjs", fixedArgs: [], desc: "诊断目标仓库环境、高质量工具与最短闭环命令" },
   select: { script: "select-tests.mjs", fixedArgs: [], desc: "按 Git 变更或 --target 单功能点定向选测并支持 --run 执行" },
-  "audit-tests": { script: "audit-tests.mjs", fixedArgs: [], desc: "跨语言反假绿静态测试审计 (FG01-FG07)" },
+  "audit-tests": { script: "audit-tests.mjs", fixedArgs: [], desc: "跨语言反假绿静态测试审计 (FG01-FG07 / SARIF)" },
   mutate: { script: "mutate-probe.mjs", fixedArgs: [], desc: "跨语言零依赖增量微变异探针（含字节级安全还原）" },
   "blind-audit": { script: "blind-audit.mjs", fixedArgs: [], desc: "生成零记忆盲审数据包或校验盲审报告 (--verify)" },
   scaffold: { script: "scaffold-catalog.mjs", fixedArgs: [], desc: "初始化测试目录与签核门禁模板" },
@@ -29,9 +30,9 @@ const COMMAND_MAP = {
 function getVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
-    return pkg.version || "3.0.0";
+    return pkg.version || "3.1.0";
   } catch {
-    return "3.0.0";
+    return "3.1.0";
   }
 }
 
@@ -47,22 +48,21 @@ function printHelp() {
   console.log("  -h, --help      显示帮助信息（或对子命令传 --help 查看详细参数）");
 }
 
-function main() {
-  const argv = process.argv.slice(2);
+export async function runCli(argv = []) {
   if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
     printHelp();
-    process.exit(0);
+    return 0;
   }
   if (argv[0] === "-v" || argv[0] === "--version") {
     console.log(getVersion());
-    process.exit(0);
+    return 0;
   }
 
   const sub = argv[0];
   const target = COMMAND_MAP[sub];
   if (!target) {
     console.error(`Unknown subcommand "${sub}". Run "test-catalog --help" to list commands.`);
-    process.exit(1);
+    return 1;
   }
 
   const scriptPath = path.join(scriptsDir, target.script);
@@ -71,20 +71,22 @@ function main() {
     sub === "recon" && (restArgs.includes("--json") || restArgs.includes("--help") || restArgs.includes("-h"));
   const forwardArgs = skipFixedForRecon ? [...restArgs] : [...target.fixedArgs, ...restArgs];
 
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.NODE_TEST_CONTEXT;
-
-  const res = spawnSync(process.execPath, [scriptPath, ...forwardArgs], {
-    cwd: process.cwd(),
-    env: cleanEnv,
-    stdio: "inherit"
-  });
-
-  if (res.error) {
-    console.error(`Failed to launch subcommand "${sub}": ${res.error.message}`);
-    process.exit(1);
+  const mod = await import(pathToFileURL(scriptPath).href);
+  if (typeof mod.runCli !== "function") {
+    console.error(`Subcommand module "${target.script}" does not export runCli.`);
+    return 1;
   }
-  process.exit(res.status ?? 1);
+  return await mod.runCli(forwardArgs);
 }
 
-main();
+if (isCliEntry(import.meta.url)) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`Failed to launch subcommand: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
+}

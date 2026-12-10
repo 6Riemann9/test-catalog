@@ -7,39 +7,31 @@
 
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { classifyStacksAndHints } from "./lib/language-registry.mjs";
 import { detectRepoAssets, tryExecFile } from "./lib/repo-detect.mjs";
 import { quoteShellArg } from "./lib/test-selector.mjs";
+import { isCliEntry } from "./lib/text-lines.mjs";
+
+const DOCTOR_USAGE = "Usage: node doctor.mjs --repo <dir> [--config <json>] [--json]";
 
 function parseArgs(argv) {
-  const args = {
-    repo: process.cwd(),
-    config: null,
-    json: false
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--json") args.json = true;
-    else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
-    else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
-    else if (token === "-h" || token === "--help") {
-      console.log("Usage: node doctor.mjs --repo <dir> [--config <json>] [--json]");
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: DOCTOR_USAGE,
+    flags: {
+      repo: { type: "string", default: process.cwd() },
+      config: { type: "string", default: null },
+      json: { type: "boolean", default: false }
     }
-  }
-  args.repo = path.resolve(args.repo);
-  return args;
+  });
+  if (help) return { help: true };
+  return {
+    help: false,
+    repo: path.resolve(values.repo),
+    config: values.config,
+    json: values.json
+  };
 }
 
 function probeRuntimeAt(bin, probeArgs = ["--version"], cwd = process.cwd()) {
@@ -85,8 +77,22 @@ function buildSuggestions(recon, adapters = []) {
   };
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(DOCTOR_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
+
   const projectCfg = loadProjectConfig(args.config, args.repo);
   const recon = detectRepoAssets(args.repo, { adapters: projectCfg.adapters });
   const probeRuntime = (bin, probeArgs = ["--version"]) => probeRuntimeAt(bin, probeArgs, args.repo);
@@ -154,7 +160,7 @@ function main() {
 
   if (args.json) {
     console.log(JSON.stringify(report, null, 2));
-    return;
+    return 0;
   }
 
   console.log(`[doctor] 项目: ${report.projectName} (${report.repo})`);
@@ -183,11 +189,17 @@ function main() {
   for (const cmd of recommendations.prGateLoop) {
     console.log(`    $ ${cmd}`);
   }
+  return 0;
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[doctor] 错误: ${err?.message || err}`);
-  process.exit(1);
+if (isCliEntry(import.meta.url)) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[doctor] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
 }

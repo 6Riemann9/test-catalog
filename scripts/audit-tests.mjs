@@ -5,76 +5,60 @@
  */
 
 import path from "node:path";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { detectRepoAssets, getCachedRepoFiles } from "./lib/repo-detect.mjs";
 import { auditTestFiles, formatAuditReportAsSarif } from "./lib/test-auditor.mjs";
 import { expandTargetPaths, selectTestsForRepo } from "./lib/test-selector.mjs";
+import { isCliEntry } from "./lib/text-lines.mjs";
+
+const AUDIT_USAGE =
+  "Usage: node audit-tests.mjs --repo <dir> [--target <csvPaths>] [--changed <csvPaths>] [--base <gitRef>] [--config <json>] [--strict] [--tier2-strict] [--json] [--format <text|json|sarif>]";
 
 function parseArgs(argv) {
-  const args = {
-    repo: process.cwd(),
-    target: null,
-    changed: null,
-    base: "HEAD",
-    config: null,
-    strict: false,
-    tier2Strict: false,
-    json: false,
-    format: "text"
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--strict") args.strict = true;
-    else if (token === "--tier2-strict") args.tier2Strict = true;
-    else if (token === "--json") {
-      args.json = true;
-      args.format = "json";
-    } else if (token === "--format") {
-      args.format = readFlagValue(argv, i, "--format").toLowerCase();
-      i += 1;
-    } else if (token.startsWith("--format=")) {
-      args.format = readInlineFlagValue(token, "--format=").toLowerCase();
-    } else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
-    else if (token === "--target") {
-      args.target = readFlagValue(argv, i, "--target");
-      i += 1;
-    } else if (token.startsWith("--target=")) args.target = readInlineFlagValue(token, "--target=");
-    else if (token === "--changed") {
-      args.changed = readFlagValue(argv, i, "--changed");
-      i += 1;
-    } else if (token.startsWith("--changed=")) args.changed = readInlineFlagValue(token, "--changed=");
-    else if (token === "--base") {
-      args.base = readFlagValue(argv, i, "--base");
-      i += 1;
-    } else if (token.startsWith("--base=")) args.base = readInlineFlagValue(token, "--base=");
-    else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
-    else if (token === "-h" || token === "--help") {
-      console.log(
-        "Usage: node audit-tests.mjs --repo <dir> [--target <csvPaths>] [--changed <csvPaths>] [--base <gitRef>] [--config <json>] [--strict] [--tier2-strict] [--json] [--format <text|json|sarif>]"
-      );
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: AUDIT_USAGE,
+    flags: {
+      repo: { type: "string", default: process.cwd() },
+      target: { type: "string", default: null },
+      changed: { type: "string", default: null },
+      base: { type: "string", default: "HEAD" },
+      config: { type: "string", default: null },
+      strict: { type: "boolean", default: false },
+      "tier2-strict": { key: "tier2Strict", type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+      format: { type: "string", default: "text", transform: (v) => String(v).toLowerCase() }
     }
+  });
+  if (help) return { help: true };
+  const format = values.json ? "json" : values.format;
+  if (!["text", "json", "sarif"].includes(format)) {
+    throw new CliUsageError(`Unsupported --format value: ${format} (expected text, json, or sarif)`);
   }
-  if (!["text", "json", "sarif"].includes(args.format)) {
-    console.error(`Unsupported --format value: ${args.format} (expected text, json, or sarif)`);
-    process.exit(1);
-  }
-  args.repo = path.resolve(args.repo);
-  return args;
+  return {
+    help: false,
+    ...values,
+    format,
+    repo: path.resolve(values.repo)
+  };
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(AUDIT_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
+
   const projectCfg = loadProjectConfig(args.config, args.repo);
   const recon = detectRepoAssets(args.repo, { adapters: projectCfg.adapters });
   const allRepoTests = [...recon.assets.unitTests, ...recon.assets.e2eSpecs];
@@ -157,14 +141,17 @@ function main() {
     }
   }
 
-  if (report.errors > 0) {
-    process.exit(1);
-  }
+  return report.errors > 0 ? 1 : 0;
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[audit-tests] 错误: ${err?.message || err}`);
-  process.exit(1);
+if (isCliEntry(import.meta.url)) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[audit-tests] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
 }

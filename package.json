@@ -1,6 +1,6 @@
 {
   "name": "test-catalog-skill",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "面向多语言、多粒度的零依赖抗假绿测试验证、增量微变异、零记忆盲审与测试治理生态工具与 Skill 套件",
   "type": "module",
   "private": true,
@@ -8,12 +8,30 @@
   "bin": {
     "test-catalog": "./bin/test-catalog.mjs"
   },
+  "exports": {
+    ".": "./bin/test-catalog.mjs",
+    "./package.json": "./package.json",
+    "./cli/*": "./scripts/*.mjs",
+    "./lib/*": "./scripts/lib/*.mjs",
+    "./resources/*": "./resources/*"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "resources/",
+    "references/",
+    "templates/",
+    "SKILL.md",
+    "README.md",
+    "LICENSE",
+    "test-catalog.config.schema.json"
+  ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "test": "node scripts/run-tests.mjs",
-    "test:scripts": "node --test tests/markdown-table.test.mjs tests/repo-detect.test.mjs tests/scaffold-catalog.test.mjs tests/validate-catalog.test.mjs tests/select-tests.test.mjs tests/sync-catalog.test.mjs tests/code-lexer.test.mjs tests/audit-tests.test.mjs tests/mutate-probe.test.mjs tests/blind-audit.test.mjs tests/cli-and-adapters.test.mjs",
+    "test:scripts": "node --test tests/shared-lib.test.mjs tests/markdown-table.test.mjs tests/repo-detect.test.mjs tests/scaffold-catalog.test.mjs tests/validate-catalog.test.mjs tests/select-tests.test.mjs tests/sync-catalog.test.mjs tests/code-lexer.test.mjs tests/audit-tests.test.mjs tests/mutate-probe.test.mjs tests/blind-audit.test.mjs tests/cli-and-adapters.test.mjs tests/verify.test.mjs",
     "test:resources": "node --test tests/worst-case-fixtures.test.mjs tests/ui-invariants.test.mjs",
     "typecheck": "npx -y --package=typescript@5 tsc --noEmit",
     "audit:self": "node bin/test-catalog.mjs audit-tests --repo . --strict",

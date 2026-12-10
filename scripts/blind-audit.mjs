@@ -7,7 +7,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { CODE_FILE_EXT_RE } from "./lib/language-registry.mjs";
 import { stripFencedCodeBlocks } from "./lib/markdown-table.mjs";
@@ -23,101 +23,45 @@ const EXPLICIT_CLOSED_PREFIX_RE =
 const EXPLICIT_CLOSED_TABLE_TAIL_RE =
   /\|\s*(?:[`*]+)?(?:FIXED|CLOSED|RESOLVED|WAIVED|已修复|已关闭|已豁免)(?:[`*]+)?\s*\|?\s*$/i;
 
+const BLIND_AUDIT_USAGE =
+  "Usage: node blind-audit.mjs --repo <dir> [--target <csv>] [--changed <csv>] [--base <ref>] [--max-file-bytes 16000] [--max-files 12] [--out <packet.md>] [--verify <report.md> [--repo <dir>] --min-score 80 --fail-on-p0 --fail-on-p1] [--json]";
+
 function parseArgs(argv) {
-  const args = {
-    repo: process.cwd(),
-    repoExplicit: false,
-    target: null,
-    changed: null,
-    base: "HEAD",
-    maxFileBytes: 16000,
-    maxFiles: 12,
-    config: null,
-    out: null,
-    verify: null,
-    minScore: 80,
-    failOnP0: true,
-    failOnP1: false,
-    json: false
-  };
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--json") args.json = true;
-    else if (token === "--fail-on-p0") args.failOnP0 = true;
-    else if (token === "--no-fail-on-p0") args.failOnP0 = false;
-    else if (token === "--fail-on-p1") args.failOnP1 = true;
-    else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      args.repoExplicit = true;
-      i += 1;
-    } else if (token.startsWith("--repo=")) {
-      args.repo = readInlineFlagValue(token, "--repo=");
-      args.repoExplicit = true;
-    } else if (token === "--max-files") {
-      args.maxFiles = Number(readFlagValue(argv, i, "--max-files"));
-      i += 1;
-    } else if (token.startsWith("--max-files=")) {
-      args.maxFiles = Number(readInlineFlagValue(token, "--max-files="));
-    } else if (token === "--target") {
-      args.target = readFlagValue(argv, i, "--target");
-      i += 1;
-    } else if (token.startsWith("--target=")) args.target = readInlineFlagValue(token, "--target=");
-    else if (token === "--changed") {
-      args.changed = readFlagValue(argv, i, "--changed");
-      i += 1;
-    } else if (token.startsWith("--changed=")) args.changed = readInlineFlagValue(token, "--changed=");
-    else if (token === "--base") {
-      args.base = readFlagValue(argv, i, "--base");
-      i += 1;
-    } else if (token.startsWith("--base=")) args.base = readInlineFlagValue(token, "--base=");
-    else if (token === "--max-file-bytes") {
-      args.maxFileBytes = Number(readFlagValue(argv, i, "--max-file-bytes"));
-      i += 1;
-    } else if (token.startsWith("--max-file-bytes=")) {
-      args.maxFileBytes = Number(readInlineFlagValue(token, "--max-file-bytes="));
-    } else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
-    else if (token === "--out") {
-      args.out = readFlagValue(argv, i, "--out");
-      i += 1;
-    } else if (token.startsWith("--out=")) args.out = readInlineFlagValue(token, "--out=");
-    else if (token === "--verify") {
-      args.verify = readFlagValue(argv, i, "--verify");
-      i += 1;
-    } else if (token.startsWith("--verify=")) args.verify = readInlineFlagValue(token, "--verify=");
-    else if (token === "--min-score") {
-      args.minScore = Number(readFlagValue(argv, i, "--min-score"));
-      i += 1;
-    } else if (token.startsWith("--min-score=")) {
-      args.minScore = Number(readInlineFlagValue(token, "--min-score="));
-    } else if (token === "-h" || token === "--help") {
-      console.log(
-        "Usage: node blind-audit.mjs --repo <dir> [--target <csv>] [--changed <csv>] [--base <ref>] [--max-file-bytes 16000] [--max-files 12] [--out <packet.md>] [--verify <report.md> [--repo <dir>] --min-score 80 --fail-on-p0 --fail-on-p1] [--json]"
-      );
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: BLIND_AUDIT_USAGE,
+    flags: {
+      repo: { type: "string", default: null },
+      target: { type: "string", default: null },
+      changed: { type: "string", default: null },
+      base: { type: "string", default: "HEAD" },
+      "max-file-bytes": { key: "maxFileBytes", type: "number", default: 16000 },
+      "max-files": { key: "maxFiles", type: "number", default: 12 },
+      config: { type: "string", default: null },
+      out: { type: "string", default: null },
+      verify: { type: "string", default: null },
+      "min-score": { key: "minScore", type: "number", default: 80 },
+      "fail-on-p0": { key: "failOnP0", type: "boolean", default: true, negativeFlag: "--no-fail-on-p0" },
+      "fail-on-p1": { key: "failOnP1", type: "boolean", default: false },
+      json: { type: "boolean", default: false }
     }
+  });
+  if (help) return { help: true };
+  if (!Number.isFinite(values.maxFileBytes) || values.maxFileBytes < 500) {
+    throw new CliUsageError(`Invalid --max-file-bytes "${values.maxFileBytes}" (must be >= 500).`);
   }
-
-  if (!Number.isFinite(args.maxFileBytes) || args.maxFileBytes < 500) {
-    console.error(`Invalid --max-file-bytes "${args.maxFileBytes}" (must be >= 500).`);
-    process.exit(1);
+  if (!Number.isInteger(values.maxFiles) || values.maxFiles < 1) {
+    throw new CliUsageError(`Invalid --max-files "${values.maxFiles}" (must be integer >= 1).`);
   }
-  if (!Number.isInteger(args.maxFiles) || args.maxFiles < 1) {
-    console.error(`Invalid --max-files "${args.maxFiles}" (must be integer >= 1).`);
-    process.exit(1);
+  if (!Number.isFinite(values.minScore) || values.minScore < 0 || values.minScore > 100) {
+    throw new CliUsageError(`Invalid --min-score "${values.minScore}" (must be within [0, 100]).`);
   }
-  if (!Number.isFinite(args.minScore) || args.minScore < 0 || args.minScore > 100) {
-    console.error(`Invalid --min-score "${args.minScore}" (must be within [0, 100]).`);
-    process.exit(1);
-  }
-  args.repo = path.resolve(args.repo);
-  return args;
+  const repoExplicit = values.repo !== null;
+  return {
+    help: false,
+    ...values,
+    repoExplicit,
+    repo: path.resolve(values.repo ?? process.cwd())
+  };
 }
 
 function formatNumberedSource(absPath, maxBytes) {
@@ -591,8 +535,21 @@ export function verifyBlindAuditReport(reportPath, options = {}) {
   };
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(BLIND_AUDIT_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
 
   if (args.verify) {
     const res = verifyBlindAuditReport(args.verify, {
@@ -611,8 +568,7 @@ function main() {
         console.log(`  [ERROR] ${e.code}: ${e.message}`);
       }
     }
-    if (res.exitCode !== 0) process.exit(res.exitCode);
-    return;
+    return res.exitCode;
   }
 
   const packet = generateBlindAuditPacket({
@@ -656,13 +612,17 @@ function main() {
   } else {
     console.log(packet.markdown);
   }
+  return 0;
 }
 
 if (isCliEntry(import.meta.url)) {
-  try {
-    main();
-  } catch (err) {
-    console.error(`[blind-audit] 错误: ${err?.message || err}`);
-    process.exit(1);
-  }
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[blind-audit] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
 }

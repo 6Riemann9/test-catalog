@@ -10,66 +10,46 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { detectRepoAssets } from "./lib/repo-detect.mjs";
 import { buildSuggestedCommands } from "./lib/test-selector.mjs";
+import { isCliEntry } from "./lib/text-lines.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(__dirname, "..");
 const templatesDir = path.join(skillRoot, "templates");
+const SCAFFOLD_USAGE =
+  "Usage: node scaffold-catalog.mjs --repo <repoDir> [--out <outDir>] [--name <projectName>] [--config <json>] [--mode minimal|full] [--force] [--json]";
 
 function parseArgs(argv) {
-  const args = {
-    repo: process.cwd(),
-    out: null,
-    name: null,
-    config: null,
-    mode: "minimal",
-    force: false,
-    json: false
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--force") args.force = true;
-    else if (token === "--json") args.json = true;
-    else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
-    else if (token === "--out") {
-      args.out = readFlagValue(argv, i, "--out");
-      i += 1;
-    } else if (token.startsWith("--out=")) args.out = readInlineFlagValue(token, "--out=");
-    else if (token === "--name") {
-      args.name = readFlagValue(argv, i, "--name");
-      i += 1;
-    } else if (token.startsWith("--name=")) args.name = readInlineFlagValue(token, "--name=");
-    else if (token === "--mode") {
-      args.mode = readFlagValue(argv, i, "--mode");
-      i += 1;
-    } else if (token.startsWith("--mode=")) args.mode = readInlineFlagValue(token, "--mode=");
-    else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
-    else if (token === "-h" || token === "--help") {
-      console.log(
-        "Usage: node scaffold-catalog.mjs --repo <repoDir> [--out <outDir>] [--name <projectName>] [--config <json>] [--mode minimal|full] [--force] [--json]"
-      );
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: SCAFFOLD_USAGE,
+    flags: {
+      repo: { type: "string", default: process.cwd() },
+      out: { type: "string", default: null },
+      name: { type: "string", default: null },
+      config: { type: "string", default: null },
+      mode: { type: "string", default: "minimal" },
+      force: { type: "boolean", default: false },
+      json: { type: "boolean", default: false }
     }
+  });
+  if (help) return { help: true };
+  if (!["minimal", "full"].includes(values.mode)) {
+    throw new CliUsageError(`Invalid --mode "${values.mode}". Expected "minimal" or "full".`);
   }
-  if (!["minimal", "full"].includes(args.mode)) {
-    console.error(`Invalid --mode "${args.mode}". Expected "minimal" or "full".`);
-    process.exit(1);
-  }
-  args.repo = path.resolve(args.repo);
-  args.out = path.resolve(args.out || path.join(args.repo, "docs", "testing"));
-  return args;
+  const repo = path.resolve(values.repo);
+  return {
+    help: false,
+    repo,
+    out: path.resolve(values.out || path.join(repo, "docs", "testing")),
+    name: values.name,
+    config: values.config,
+    mode: values.mode,
+    force: values.force,
+    json: values.json
+  };
 }
 
 function buildCommandSummaries(recon, adapters = []) {
@@ -179,8 +159,22 @@ function writeWithGuard(targetPath, content, force) {
   return "written";
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(SCAFFOLD_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
+
   const projectCfg = loadProjectConfig(args.config, args.repo);
   const recon = detectRepoAssets(args.repo, {
     customName: args.name,
@@ -188,7 +182,7 @@ function main() {
   });
   if (args.json) {
     console.log(JSON.stringify(recon, null, 2));
-    return;
+    return 0;
   }
 
   const catalogTpl = fs.readFileSync(
@@ -227,11 +221,17 @@ function main() {
   for (const [name, st] of Object.entries(report.files)) {
     console.log(`  - ${path.join(args.out, name)} -> ${st.toUpperCase()}`);
   }
+  return 0;
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[scaffold-catalog] 错误: ${err?.message || err}`);
-  process.exit(1);
+if (isCliEntry(import.meta.url)) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[scaffold-catalog] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
 }

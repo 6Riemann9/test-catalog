@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/6Riemann9/test-catalog/blob/main/test-catalog.config.schema.json",
+  "title": "test-catalog project configuration",
+  "description": "Configuration schema for test-catalog (test-catalog.config.json)",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference"
+    },
+    "scoring": {
+      "type": "object",
+      "description": "Catalog/ledger release health scoring configuration (supports legacy top-level baseScore/passThreshold/penalties as well)",
+      "additionalProperties": false,
+      "properties": {
+        "baseScore": {
+          "type": "number",
+          "minimum": 1,
+          "default": 100
+        },
+        "passThreshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 60
+        },
+        "penalties": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "P0": { "type": "number", "minimum": 0, "default": 30 },
+            "P1": { "type": "number", "minimum": 0, "default": 15 },
+            "P2": { "type": "number", "minimum": 0, "default": 5 },
+            "P3": { "type": "number", "minimum": 0, "default": 1 }
+          }
+        }
+      }
+    },
+    "baseScore": {
+      "type": "number",
+      "minimum": 1,
+      "description": "Legacy v2.1 flat scoring field (prefer scoring.baseScore)"
+    },
+    "passThreshold": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Legacy v2.1 flat scoring field (prefer scoring.passThreshold)"
+    },
+    "penalties": {
+      "type": "object",
+      "description": "Legacy v2.1 flat scoring penalties (prefer scoring.penalties)",
+      "additionalProperties": false,
+      "properties": {
+        "P0": { "type": "number", "minimum": 0 },
+        "P1": { "type": "number", "minimum": 0 },
+        "P2": { "type": "number", "minimum": 0 },
+        "P3": { "type": "number", "minimum": 0 }
+      }
+    },
+    "adapters": {
+      "type": "array",
+      "description": "Custom test runner & language adapters",
+      "items": {
+        "type": "object",
+        "required": ["name", "testCommand"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "extensions": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": []
+          },
+          "testPattern": {
+            "type": ["string", "null"],
+            "default": null
+          },
+          "testCommand": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Template command supporting {{files}} placeholder"
+          },
+          "smokeCommand": {
+            "type": ["string", "null"],
+            "default": null
+          },
+          "mutationCommand": {
+            "type": ["string", "null"],
+            "default": null
+          },
+          "tier": {
+            "type": "string",
+            "enum": ["T0", "T1", "T2"],
+            "default": "T0"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "default": []
+    },
+    "auditTests": {
+      "type": "object",
+      "description": "Anti-false-green static audit rules and thresholds (FG01-FG07)",
+      "additionalProperties": false,
+      "properties": {
+        "tier2Mode": {
+          "type": "string",
+          "enum": ["warn", "strict"],
+          "default": "warn"
+        },
+        "ignoreRules": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["FG01", "FG02", "FG03", "FG04", "FG05", "FG06", "FG07"]
+          },
+          "default": []
+        },
+        "ignorePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "maxMockToAssertRatio": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.5
+        },
+        "minAssertsPerTest": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1
+        }
+      }
+    },
+    "mutation": {
+      "type": "object",
+      "description": "Incremental micro-mutation probe defaults",
+      "additionalProperties": false,
+      "properties": {
+        "maxMutants": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 15
+        },
+        "minScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "default": 60
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "default": 10000
+        },
+        "excludePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "description": "Playwright UI invariant probe options",
+      "additionalProperties": true,
+      "properties": {
+        "screenshotDir": {
+          "type": "string"
+        },
+        "contrastMinRatio": {
+          "type": "number",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}

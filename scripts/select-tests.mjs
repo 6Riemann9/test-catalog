@@ -4,83 +4,62 @@
  */
 
 import path from "node:path";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import { runCommands, selectTestsForRepo } from "./lib/test-selector.mjs";
+import { isCliEntry } from "./lib/text-lines.mjs";
+
+const SELECT_USAGE =
+  "Usage: node select-tests.mjs --repo <dir> [--tier T0|T1|T2] [--base <gitRef>] [--changed <csvPaths>] [--target <csvPaths>] [--config <json>] [--max-t0-e2e <n>] [--run] [--fail-on-empty] [--json]";
 
 /**
  * 解析命令行参数
  */
 function parseArgs(argv) {
-  const args = {
-    repo: process.cwd(),
-    tier: "T0",
-    base: "HEAD",
-    changed: null,
-    target: null,
-    config: null,
-    maxT0E2e: 3,
-    run: false,
-    failOnEmpty: false,
-    json: false
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--json") args.json = true;
-    else if (token === "--run") args.run = true;
-    else if (token === "--fail-on-empty") args.failOnEmpty = true;
-    else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
-    else if (token === "--tier") {
-      args.tier = readFlagValue(argv, i, "--tier").toUpperCase();
-      i += 1;
-    } else if (token.startsWith("--tier=")) args.tier = readInlineFlagValue(token, "--tier=").toUpperCase();
-    else if (token === "--base") {
-      args.base = readFlagValue(argv, i, "--base");
-      i += 1;
-    } else if (token.startsWith("--base=")) args.base = readInlineFlagValue(token, "--base=");
-    else if (token === "--changed") {
-      args.changed = readFlagValue(argv, i, "--changed");
-      i += 1;
-    } else if (token.startsWith("--changed=")) args.changed = readInlineFlagValue(token, "--changed=");
-    else if (token === "--target") {
-      args.target = readFlagValue(argv, i, "--target");
-      i += 1;
-    } else if (token.startsWith("--target=")) args.target = readInlineFlagValue(token, "--target=");
-    else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
-    else if (token === "--max-t0-e2e") {
-      args.maxT0E2e = Number(readFlagValue(argv, i, "--max-t0-e2e"));
-      i += 1;
-    } else if (token.startsWith("--max-t0-e2e=")) {
-      args.maxT0E2e = Number(readInlineFlagValue(token, "--max-t0-e2e="));
-    } else if (token === "-h" || token === "--help") {
-      console.log(
-        "Usage: node select-tests.mjs --repo <dir> [--tier T0|T1|T2] [--base <gitRef>] [--changed <csvPaths>] [--target <csvPaths>] [--config <json>] [--max-t0-e2e <n>] [--run] [--fail-on-empty] [--json]"
-      );
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: SELECT_USAGE,
+    flags: {
+      repo: { type: "string", default: process.cwd() },
+      tier: { type: "string", default: "T0", transform: (v) => String(v).toUpperCase() },
+      base: { type: "string", default: "HEAD" },
+      changed: { type: "string", default: null },
+      target: { type: "string", default: null },
+      config: { type: "string", default: null },
+      "max-t0-e2e": { key: "maxT0E2e", type: "number", default: 3 },
+      run: { type: "boolean", default: false },
+      "fail-on-empty": { key: "failOnEmpty", type: "boolean", default: false },
+      json: { type: "boolean", default: false }
     }
+  });
+  if (help) return { help: true };
+  if (!["T0", "T1", "T2"].includes(values.tier)) {
+    throw new CliUsageError(`Invalid --tier "${values.tier}". Expected T0, T1, or T2.`);
   }
-  if (!["T0", "T1", "T2"].includes(args.tier)) {
-    console.error(`Invalid --tier "${args.tier}". Expected T0, T1, or T2.`);
-    process.exit(1);
+  if (!Number.isFinite(values.maxT0E2e) || values.maxT0E2e < 0) {
+    throw new CliUsageError(`Invalid --max-t0-e2e "${values.maxT0E2e}".`);
   }
-  if (!Number.isFinite(args.maxT0E2e) || args.maxT0E2e < 0) {
-    console.error(`Invalid --max-t0-e2e "${args.maxT0E2e}".`);
-    process.exit(1);
-  }
-  args.repo = path.resolve(args.repo);
-  return args;
+  return {
+    help: false,
+    ...values,
+    repo: path.resolve(values.repo)
+  };
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(SELECT_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
+
   const result = selectTestsForRepo(args.repo, {
     tier: args.tier,
     base: args.base,
@@ -143,19 +122,25 @@ function main() {
     if (!args.json) {
       console.error("[select-tests] ERR: 未匹配到任何关联测试或执行命令 (--fail-on-empty 触发退出码 3)。");
     }
-    process.exit(3);
+    return 3;
   }
 
   if (args.run) {
     // 当 --run 与 --json 同传时，把子命令执行日志重定向到 stderr 保障 stdout 保持纯粹合法 JSON
     const code = runCommands(args.repo, result.suggestedCommands, { quietStdout: args.json });
-    if (code !== 0) process.exit(code);
+    if (code !== 0) return code;
   }
+  return 0;
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[select-tests] 错误: ${err?.message || err}`);
-  process.exit(1);
+if (isCliEntry(import.meta.url)) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[select-tests] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
 }

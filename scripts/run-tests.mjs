@@ -23,7 +23,8 @@ const scriptTests = [
   "tests/audit-tests.test.mjs",
   "tests/mutate-probe.test.mjs",
   "tests/blind-audit.test.mjs",
-  "tests/cli-and-adapters.test.mjs"
+  "tests/cli-and-adapters.test.mjs",
+  "tests/verify.test.mjs"
 ];
 
 const resourceTests = [

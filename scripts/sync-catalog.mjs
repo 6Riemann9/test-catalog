@@ -12,62 +12,46 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import { analyzeSourceLexemes, LEX_KIND } from "./lib/code-lexer.mjs";
 import { loadProjectConfig } from "./lib/config-loader.mjs";
 import { detectLanguageFamily } from "./lib/language-registry.mjs";
 import { detectRepoAssets } from "./lib/repo-detect.mjs";
 import { splitTableRow, stripBackticks } from "./lib/markdown-table.mjs";
-import { buildLineStarts, stripBom } from "./lib/text-lines.mjs";
+import { buildLineStarts, isCliEntry, stripBom } from "./lib/text-lines.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(__dirname, "..");
 
 const START_MARKER = "<!-- AUTO-CATALOG:START -->";
 const END_MARKER = "<!-- AUTO-CATALOG:END -->";
+const SYNC_USAGE =
+  "Usage: node sync-catalog.mjs --repo <dir> [--catalog <path>] [--config <json>] [--dry-run] [--json]";
 
 const TEST_DECL_RE =
   /^\s*(?:export\s+)?(?:async\s+)?(?:(?:test|it|describe|testWidgets)\s*(?:\.\w+)?\s*\(|(?:it|specify|describe|context)\s+["'`]|(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)|func\s+(Test[A-Za-z0-9_]+|test[A-Za-z0-9_]+|[A-Za-z0-9_]+)\s*\(|(?:(?:public|private|internal|protected|override|open)\s+)*(?:suspend\s+)?fun\s+(?:`[^`\r\n]+`|[A-Za-z0-9_]+)\s*\(|fn\s+([A-Za-z0-9_]+)\s*\(|(?:public|private|protected)?\s*(?:static\s+)?(?:async\s+)?(?:void|Task(?:<[^>]+>)?|function)\s+([A-Za-z0-9_]+)\s*\(|TEST(?:_F|_P|_CASE)?\s*\(|test\s+["'`][^"'`\r\n]+["'`]\s*\{)/;
 
 function parseArgs(argv) {
-  const args = {
-    repo: process.cwd(),
-    catalog: null,
-    config: null,
-    dryRun: false,
-    json: false
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--dry-run") args.dryRun = true;
-    else if (token === "--json") args.json = true;
-    else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
-    else if (token === "--catalog") {
-      args.catalog = readFlagValue(argv, i, "--catalog");
-      i += 1;
-    } else if (token.startsWith("--catalog=")) args.catalog = readInlineFlagValue(token, "--catalog=");
-    else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
-    else if (token === "-h" || token === "--help") {
-      console.log(
-        "Usage: node sync-catalog.mjs --repo <dir> [--catalog <path>] [--config <json>] [--dry-run] [--json]"
-      );
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: SYNC_USAGE,
+    flags: {
+      repo: { type: "string", default: process.cwd() },
+      catalog: { type: "string", default: null },
+      config: { type: "string", default: null },
+      "dry-run": { key: "dryRun", type: "boolean", default: false },
+      json: { type: "boolean", default: false }
     }
-  }
-  args.repo = path.resolve(args.repo);
-  args.catalog = path.resolve(
-    args.catalog || path.join(args.repo, "docs", "testing", "TEST-CATALOG.md")
-  );
-  return args;
+  });
+  if (help) return { help: true };
+  const repo = path.resolve(values.repo);
+  return {
+    help: false,
+    repo,
+    catalog: path.resolve(values.catalog || path.join(repo, "docs", "testing", "TEST-CATALOG.md")),
+    config: values.config,
+    dryRun: values.dryRun,
+    json: values.json
+  };
 }
 
 /**
@@ -320,8 +304,22 @@ function writeUpdatedCatalog(catalogPath, content, autoBlock, dryRun) {
   return updated;
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(SYNC_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
+
   const projectCfg = loadProjectConfig(args.config, args.repo);
   const recon = detectRepoAssets(args.repo, { adapters: projectCfg.adapters });
   const baseContent = loadOrCreateCatalogBase(args.catalog, recon);
@@ -360,7 +358,7 @@ function main() {
 
   if (args.json) {
     console.log(JSON.stringify(summary, null, 2));
-    return;
+    return 0;
   }
 
   console.log(
@@ -369,11 +367,17 @@ function main() {
   for (const w of duplicateWarnings) {
     console.warn(`WARN: ${w}`);
   }
+  return 0;
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[sync-catalog] 错误: ${err?.message || err}`);
-  process.exit(1);
+if (isCliEntry(import.meta.url)) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[sync-catalog] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
 }

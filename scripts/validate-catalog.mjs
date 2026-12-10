@@ -11,7 +11,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import {
   extractPathTokens,
   hasPlaceholder,
@@ -39,73 +39,41 @@ function isFailedEvidenceResult(text) {
   return /(?:^|\b)(?:fail|failed|error)(?:\b|$)|失败|不通过/i.test(withoutZeroCounters);
 }
 
+const VALIDATE_USAGE =
+  "Usage: node validate-catalog.mjs [--catalog <path>] [--ledger <path>] [--signoff <path>] [--repo <dir>] [--config <json>] [--strict] [--release] [--fail-on-block] [--json]";
+
 /**
  * 解析 CLI 参数
  * @param {string[]} argv CLI 参数列表
  */
 function parseArgs(argv) {
-  const args = {
-    catalog: null,
-    ledger: null,
-    signoff: null,
-    repo: null,
-    config: null,
-    strict: false,
-    release: false,
-    failOnBlock: false,
-    json: false
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--strict") args.strict = true;
-    else if (token === "--release") args.release = true;
-    else if (token === "--fail-on-block") args.failOnBlock = true;
-    else if (token === "--json") args.json = true;
-    else if (token === "--catalog") {
-      args.catalog = readFlagValue(argv, i, "--catalog");
-      i += 1;
-    } else if (token.startsWith("--catalog=")) {
-      args.catalog = readInlineFlagValue(token, "--catalog=");
-    } else if (token === "--ledger") {
-      args.ledger = readFlagValue(argv, i, "--ledger");
-      i += 1;
-    } else if (token.startsWith("--ledger=")) {
-      args.ledger = readInlineFlagValue(token, "--ledger=");
-    } else if (token === "--signoff") {
-      args.signoff = readFlagValue(argv, i, "--signoff");
-      i += 1;
-    } else if (token.startsWith("--signoff=")) {
-      args.signoff = readInlineFlagValue(token, "--signoff=");
-    } else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      i += 1;
-    } else if (token.startsWith("--repo=")) {
-      args.repo = readInlineFlagValue(token, "--repo=");
-    } else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) {
-      args.config = readInlineFlagValue(token, "--config=");
-    } else if (token === "-h" || token === "--help") {
-      console.log(
-        "Usage: node validate-catalog.mjs [--catalog <path>] [--ledger <path>] [--signoff <path>] [--repo <dir>] [--config <json>] [--strict] [--release] [--fail-on-block] [--json]"
-      );
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: VALIDATE_USAGE,
+    flags: {
+      catalog: { type: "string", default: null },
+      ledger: { type: "string", default: null },
+      signoff: { type: "string", default: null },
+      repo: { type: "string", default: null },
+      config: { type: "string", default: null },
+      strict: { type: "boolean", default: false },
+      release: { type: "boolean", default: false },
+      "fail-on-block": { key: "failOnBlock", type: "boolean", default: false },
+      json: { type: "boolean", default: false }
     }
+  });
+  if (help) return { help: true };
+  if (!values.catalog && !values.ledger && !values.signoff) {
+    throw new CliUsageError("At least one of --catalog, --ledger, or --signoff is required.");
   }
-  if (!args.catalog && !args.ledger && !args.signoff) {
-    console.error("At least one of --catalog, --ledger, or --signoff is required.");
-    process.exit(1);
-  }
-  if (args.catalog) args.catalog = path.resolve(args.catalog);
-  if (args.ledger) args.ledger = path.resolve(args.ledger);
-  if (args.signoff) args.signoff = path.resolve(args.signoff);
-  if (args.repo) args.repo = path.resolve(args.repo);
-  if (args.config) args.config = path.resolve(args.config);
-  return args;
+  return {
+    help: false,
+    ...values,
+    catalog: values.catalog ? path.resolve(values.catalog) : null,
+    ledger: values.ledger ? path.resolve(values.ledger) : null,
+    signoff: values.signoff ? path.resolve(values.signoff) : null,
+    repo: values.repo ? path.resolve(values.repo) : null,
+    config: values.config ? path.resolve(values.config) : null
+  };
 }
 
 function isPathWithin(baseDir, targetPath) {
@@ -765,15 +733,29 @@ export function validateSignoffFile(signoffPath, release) {
   };
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(VALIDATE_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
+
   const fallbackDir = args.repo || (args.ledger ? path.dirname(args.ledger) : null);
   let scoringConfig;
   try {
     scoringConfig = loadScoringConfig(args.config, fallbackDir);
   } catch (err) {
     console.error(`[validate-catalog] ${(err && err.message) || err}`);
-    process.exit(1);
+    return 1;
   }
 
   const result = { catalog: null, ledger: null, signoff: null, errors: [], warnings: [] };
@@ -834,15 +816,19 @@ function main() {
 
   // 在 --release 模式下，任何阻断状态即使未传 --fail-on-block 也必然失败退出
   if (result.errors.length > 0 || ((args.failOnBlock || args.release) && result.blocked)) {
-    process.exit(1);
+    return 1;
   }
+  return 0;
 }
 
 if (isCliEntry(import.meta.url)) {
-  try {
-    main();
-  } catch (err) {
-    console.error(`[validate-catalog] 错误: ${err?.message || err}`);
-    process.exit(1);
-  }
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[validate-catalog] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
 }

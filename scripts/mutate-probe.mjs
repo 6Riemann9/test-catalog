@@ -5,105 +5,68 @@
  */
 
 import path from "node:path";
-import { readFlagValue, readInlineFlagValue } from "./lib/cli-args.mjs";
+import { CliUsageError, parseCliFlags } from "./lib/cli-args.mjs";
 import { runMutationProbeAsync } from "./lib/mutation-engine.mjs";
+import { isCliEntry } from "./lib/text-lines.mjs";
+
+const MUTATE_USAGE =
+  "Usage: node mutate-probe.mjs --target <sourceFile> [--repo <dir>] [--cmd <testCmd> (auto-resolved if omitted)] [--lines 10-50] [--git-diff] [--max-mutants 15] [--min-score 60] [--timeout-ms <ms>] [--bail] [--config <json>] [--run] [--json]";
 
 function parseArgs(argv) {
-  const args = {
-    repo: process.cwd(),
-    target: null,
-    cmd: null,
-    lines: null,
-    gitDiff: false,
-    base: "HEAD",
-    maxMutants: undefined,
-    minScore: undefined,
-    timeoutMs: undefined,
-    config: null,
-    run: false,
-    bail: false,
-    json: false
-  };
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--run") args.run = true;
-    else if (token === "--bail") args.bail = true;
-    else if (token === "--git-diff") args.gitDiff = true;
-    else if (token === "--json") args.json = true;
-    else if (token === "--repo") {
-      args.repo = readFlagValue(argv, i, "--repo");
-      i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
-    else if (token === "--target") {
-      args.target = readFlagValue(argv, i, "--target");
-      i += 1;
-    } else if (token.startsWith("--target=")) args.target = readInlineFlagValue(token, "--target=");
-    else if (token === "--cmd") {
-      args.cmd = readFlagValue(argv, i, "--cmd");
-      i += 1;
-    } else if (token.startsWith("--cmd=")) args.cmd = readInlineFlagValue(token, "--cmd=");
-    else if (token === "--lines") {
-      args.lines = readFlagValue(argv, i, "--lines");
-      i += 1;
-    } else if (token.startsWith("--lines=")) args.lines = readInlineFlagValue(token, "--lines=");
-    else if (token === "--base") {
-      args.base = readFlagValue(argv, i, "--base");
-      i += 1;
-    } else if (token.startsWith("--base=")) args.base = readInlineFlagValue(token, "--base=");
-    else if (token === "--max-mutants") {
-      args.maxMutants = Number(readFlagValue(argv, i, "--max-mutants"));
-      i += 1;
-    } else if (token.startsWith("--max-mutants=")) {
-      args.maxMutants = Number(readInlineFlagValue(token, "--max-mutants="));
-    } else if (token === "--min-score") {
-      args.minScore = Number(readFlagValue(argv, i, "--min-score"));
-      i += 1;
-    } else if (token.startsWith("--min-score=")) {
-      args.minScore = Number(readInlineFlagValue(token, "--min-score="));
-    } else if (token === "--timeout-ms") {
-      args.timeoutMs = Number(readFlagValue(argv, i, "--timeout-ms"));
-      i += 1;
-    } else if (token.startsWith("--timeout-ms=")) {
-      args.timeoutMs = Number(readInlineFlagValue(token, "--timeout-ms="));
-    } else if (token === "--config") {
-      args.config = readFlagValue(argv, i, "--config");
-      i += 1;
-    } else if (token.startsWith("--config=")) args.config = readInlineFlagValue(token, "--config=");
-    else if (token === "-h" || token === "--help") {
-      console.log(
-        "Usage: node mutate-probe.mjs --target <sourceFile> [--repo <dir>] [--cmd <testCmd> (auto-resolved if omitted)] [--lines 10-50] [--git-diff] [--max-mutants 15] [--min-score 60] [--timeout-ms <ms>] [--bail] [--config <json>] [--run] [--json]"
-      );
-      process.exit(0);
-    } else {
-      console.error(`Unknown or incomplete argument: ${token}`);
-      process.exit(1);
+  const { help, values } = parseCliFlags(argv, {
+    usage: MUTATE_USAGE,
+    flags: {
+      repo: { type: "string", default: process.cwd() },
+      target: { type: "string", default: null },
+      cmd: { type: "string", default: null },
+      lines: { type: "string", default: null },
+      "git-diff": { key: "gitDiff", type: "boolean", default: false },
+      base: { type: "string", default: "HEAD" },
+      "max-mutants": { key: "maxMutants", type: "number", default: undefined },
+      "min-score": { key: "minScore", type: "number", default: undefined },
+      "timeout-ms": { key: "timeoutMs", type: "number", default: undefined },
+      config: { type: "string", default: null },
+      run: { type: "boolean", default: false },
+      bail: { type: "boolean", default: false },
+      json: { type: "boolean", default: false }
     }
+  });
+  if (help) return { help: true };
+  if (!values.target) {
+    throw new CliUsageError("Missing required --target <sourceFile>.");
   }
-
-  if (!args.target) {
-    console.error("Missing required --target <sourceFile>.");
-    process.exit(1);
+  if (values.maxMutants !== undefined && (!Number.isInteger(values.maxMutants) || values.maxMutants < 1)) {
+    throw new CliUsageError(`Invalid --max-mutants "${values.maxMutants}".`);
   }
-  if (args.maxMutants !== undefined && (!Number.isInteger(args.maxMutants) || args.maxMutants < 1)) {
-    console.error(`Invalid --max-mutants "${args.maxMutants}".`);
-    process.exit(1);
+  if (values.minScore !== undefined && (!Number.isFinite(values.minScore) || values.minScore < 0 || values.minScore > 100)) {
+    throw new CliUsageError(`Invalid --min-score "${values.minScore}".`);
   }
-  if (args.minScore !== undefined && (!Number.isFinite(args.minScore) || args.minScore < 0 || args.minScore > 100)) {
-    console.error(`Invalid --min-score "${args.minScore}".`);
-    process.exit(1);
+  if (values.timeoutMs !== undefined && (!Number.isFinite(values.timeoutMs) || values.timeoutMs <= 0)) {
+    throw new CliUsageError(`Invalid --timeout-ms "${values.timeoutMs}".`);
   }
-  if (args.timeoutMs !== undefined && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) {
-    console.error(`Invalid --timeout-ms "${args.timeoutMs}".`);
-    process.exit(1);
-  }
-
-  args.repo = path.resolve(args.repo);
-  return args;
+  return {
+    help: false,
+    ...values,
+    repo: path.resolve(values.repo)
+  };
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function runCli(argv = []) {
+  let args;
+  try {
+    args = parseArgs(argv);
+    if (args.help) {
+      console.log(MUTATE_USAGE);
+      return 0;
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      console.error(err.message);
+      return err.exitCode;
+    }
+    throw err;
+  }
+
   const result = await runMutationProbeAsync({
     repoDir: args.repo,
     targetPath: args.target,
@@ -154,12 +117,17 @@ async function main() {
     }
   }
 
-  if (result.exitCode !== 0) {
-    process.exit(result.exitCode);
-  }
+  return result.exitCode || 0;
 }
 
-main().catch((err) => {
-  console.error(`[mutate-probe] 错误: ${err?.message || err}`);
-  process.exit(1);
-});
+if (isCliEntry(import.meta.url)) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      if (code) process.exitCode = code;
+    },
+    (err) => {
+      console.error(`[mutate-probe] 错误: ${err?.message || err}`);
+      process.exitCode = 1;
+    }
+  );
+}

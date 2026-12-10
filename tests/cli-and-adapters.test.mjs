@@ -251,8 +251,9 @@ test("v3.0 盲审回归：Monorepo 子包/Gradle/纯 Dart/BOM 配置与 POSIX $i
 });
 
 test("bin/test-catalog.mjs 统一路由 doctor / recon / select / audit-tests 与 --version", () => {
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8")).version;
   const ver = execFileSync(process.execPath, [binPath, "--version"], { encoding: "utf8" }).trim();
-  assert.equal(ver, "3.0.0");
+  assert.equal(ver, pkgVersion);
 
   const docOut = execFileSync(process.execPath, [binPath, "doctor", "--repo", repoRoot, "--json"], {
     encoding: "utf8"

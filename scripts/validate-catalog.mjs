@@ -21,7 +21,7 @@ import {
   updateFenceState
 } from "./lib/markdown-table.mjs";
 import { computeHealthScore, EVIDENCE_TAGS, loadScoringConfig } from "./lib/scoring.mjs";
-import { stripBom } from "./lib/text-lines.mjs";
+import { isCliEntry, stripBom } from "./lib/text-lines.mjs";
 
 const CLOSED_STATUS_RE = /^(?:已修复|已关闭|已豁免|FIXED|CLOSED|RESOLVED|WAIVED)$/i;
 const NOT_EXECUTED_RESULT_RE = /^(?:N\/A|TBD|SKIPPED|PENDING|未执行|未跑|跳过|待定|[-—]+)$/i;
@@ -130,7 +130,7 @@ function isInsideRepo(absRoot, candidate) {
 /**
  * 校验主测试目录 TEST-CATALOG.md
  */
-function validateCatalogFile(catalogPath, repoRoot, strict, release) {
+export function validateCatalogFile(catalogPath, repoRoot, strict, release) {
   const errors = [];
   const warnings = [];
   const absRepoRoot = repoRoot ? path.resolve(repoRoot) : null;
@@ -312,7 +312,7 @@ function validateCatalogFile(catalogPath, repoRoot, strict, release) {
 /**
  * 校验缺陷审计台账 BUG-AUDIT-LEDGER.md，并基于共享模型计算健康分
  */
-function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
+export function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
   const errors = [];
   const warnings = [];
   if (!fs.existsSync(ledgerPath)) {
@@ -376,7 +376,15 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
         const subFence = updateFenceState(subLine, innerFence);
         innerFence = subFence.nextState;
         if (!subFence.insideFence && !subFence.isFenceLine) {
-          if (/^\s*(?:#{1,4}\s+|---\s*$|\|)/.test(subLine)) break;
+          if (/^\s*(?:#{1,4}\s+|---\s*$)/.test(subLine)) break;
+          const subCells = splitTableRow(subLine);
+          if (
+            subCells &&
+            ((subCells.some((c) => /^ID$/i.test(c)) && subCells.some((c) => /级别|严重程度|Severity/i.test(c))) ||
+              subCells.some((c) => /验证维度|Verify\s*Dimension/i.test(c)))
+          ) {
+            break;
+          }
           if (hasPlaceholder(subLine)) {
             if (strict || release) {
               errors.push(`L${j + 1} (${id}): 缺陷卡片正文存在未替换 {{TODO:...}} 占位符`);
@@ -533,6 +541,9 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
 
       const sevRaw = stripBackticks(cells[sumColIdx.sev ?? 1] || "");
       const sevMatch = /^(P[0-3])$/i.exec(sevRaw) || /^(P[0-3])/.exec(cellId);
+      if (!sevMatch) {
+        errors.push(`L${lineNo} (${cellId}): 汇总表严重度 "${sevRaw || "空"}" 非法（必须为 P0 / P1 / P2 / P3）`);
+      }
       const severity = sevMatch ? sevMatch[1].toUpperCase() : "P2";
 
       const evidenceText =
@@ -604,7 +615,7 @@ function validateLedgerFile(ledgerPath, scoringConfig, strict, release) {
  * 校验人工手操验收签核单 MANUAL-QA-SIGNOFF.md
  * 严格限定在表格结果/状态单元格内解析勾选状态，防止备注栏伪造与结论行混入计数
  */
-function validateSignoffFile(signoffPath, release) {
+export function validateSignoffFile(signoffPath, release) {
   const errors = [];
   const warnings = [];
   if (!fs.existsSync(signoffPath)) {
@@ -827,9 +838,11 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[validate-catalog] 错误: ${err?.message || err}`);
-  process.exit(1);
+if (isCliEntry(import.meta.url)) {
+  try {
+    main();
+  } catch (err) {
+    console.error(`[validate-catalog] 错误: ${err?.message || err}`);
+    process.exit(1);
+  }
 }

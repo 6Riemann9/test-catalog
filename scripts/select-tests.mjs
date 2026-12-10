@@ -20,12 +20,14 @@ function parseArgs(argv) {
     config: null,
     maxT0E2e: 3,
     run: false,
+    failOnEmpty: false,
     json: false
   };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === "--json") args.json = true;
     else if (token === "--run") args.run = true;
+    else if (token === "--fail-on-empty") args.failOnEmpty = true;
     else if (token === "--repo") {
       args.repo = readFlagValue(argv, i, "--repo");
       i += 1;
@@ -57,7 +59,7 @@ function parseArgs(argv) {
       args.maxT0E2e = Number(readInlineFlagValue(token, "--max-t0-e2e="));
     } else if (token === "-h" || token === "--help") {
       console.log(
-        "Usage: node select-tests.mjs --repo <dir> [--tier T0|T1|T2] [--base <gitRef>] [--changed <csvPaths>] [--target <csvPaths>] [--config <json>] [--max-t0-e2e <n>] [--run] [--json]"
+        "Usage: node select-tests.mjs --repo <dir> [--tier T0|T1|T2] [--base <gitRef>] [--changed <csvPaths>] [--target <csvPaths>] [--config <json>] [--max-t0-e2e <n>] [--run] [--fail-on-empty] [--json]"
       );
       process.exit(0);
     } else {
@@ -130,6 +132,18 @@ function main() {
         console.log(`    $ ${cmd}`);
       }
     }
+  }
+
+  if (
+    args.failOnEmpty &&
+    result.selectedUnitTests.length === 0 &&
+    result.selectedE2eSpecs.length === 0 &&
+    result.suggestedCommands.length === 0
+  ) {
+    if (!args.json) {
+      console.error("[select-tests] ERR: 未匹配到任何关联测试或执行命令 (--fail-on-empty 触发退出码 3)。");
+    }
+    process.exit(3);
   }
 
   if (args.run) {

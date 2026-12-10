@@ -26,10 +26,12 @@ const EXPLICIT_CLOSED_TABLE_TAIL_RE =
 function parseArgs(argv) {
   const args = {
     repo: process.cwd(),
+    repoExplicit: false,
     target: null,
     changed: null,
     base: "HEAD",
     maxFileBytes: 16000,
+    maxFiles: 12,
     config: null,
     out: null,
     verify: null,
@@ -47,9 +49,17 @@ function parseArgs(argv) {
     else if (token === "--fail-on-p1") args.failOnP1 = true;
     else if (token === "--repo") {
       args.repo = readFlagValue(argv, i, "--repo");
+      args.repoExplicit = true;
       i += 1;
-    } else if (token.startsWith("--repo=")) args.repo = readInlineFlagValue(token, "--repo=");
-    else if (token === "--target") {
+    } else if (token.startsWith("--repo=")) {
+      args.repo = readInlineFlagValue(token, "--repo=");
+      args.repoExplicit = true;
+    } else if (token === "--max-files") {
+      args.maxFiles = Number(readFlagValue(argv, i, "--max-files"));
+      i += 1;
+    } else if (token.startsWith("--max-files=")) {
+      args.maxFiles = Number(readInlineFlagValue(token, "--max-files="));
+    } else if (token === "--target") {
       args.target = readFlagValue(argv, i, "--target");
       i += 1;
     } else if (token.startsWith("--target=")) args.target = readInlineFlagValue(token, "--target=");
@@ -85,7 +95,7 @@ function parseArgs(argv) {
       args.minScore = Number(readInlineFlagValue(token, "--min-score="));
     } else if (token === "-h" || token === "--help") {
       console.log(
-        "Usage: node blind-audit.mjs --repo <dir> [--target <csv>] [--changed <csv>] [--base <ref>] [--max-file-bytes 16000] [--out <packet.md>] [--verify <report.md> --min-score 80 --fail-on-p0 --fail-on-p1] [--json]"
+        "Usage: node blind-audit.mjs --repo <dir> [--target <csv>] [--changed <csv>] [--base <ref>] [--max-file-bytes 16000] [--max-files 12] [--out <packet.md>] [--verify <report.md> [--repo <dir>] --min-score 80 --fail-on-p0 --fail-on-p1] [--json]"
       );
       process.exit(0);
     } else {
@@ -96,6 +106,10 @@ function parseArgs(argv) {
 
   if (!Number.isFinite(args.maxFileBytes) || args.maxFileBytes < 500) {
     console.error(`Invalid --max-file-bytes "${args.maxFileBytes}" (must be >= 500).`);
+    process.exit(1);
+  }
+  if (!Number.isInteger(args.maxFiles) || args.maxFiles < 1) {
+    console.error(`Invalid --max-files "${args.maxFiles}" (must be integer >= 1).`);
     process.exit(1);
   }
   if (!Number.isFinite(args.minScore) || args.minScore < 0 || args.minScore > 100) {
@@ -163,13 +177,14 @@ export function generateBlindAuditPacket(options) {
     ])
   ].sort();
 
-  const sourceFiles = directTargetFiles.slice(0, 10);
-  const omittedSourceFiles = directTargetFiles.slice(10);
-  const testFiles = relatedTestFiles.slice(0, 12);
-  const omittedTestFiles = relatedTestFiles.slice(12);
+  const maxFiles = Number.isInteger(options.maxFiles) && options.maxFiles >= 1 ? options.maxFiles : 12;
+  const sourceFiles = directTargetFiles.slice(0, maxFiles);
+  const omittedSourceFiles = directTargetFiles.slice(maxFiles);
+  const testFiles = relatedTestFiles.slice(0, maxFiles);
+  const omittedTestFiles = relatedTestFiles.slice(maxFiles);
 
-  // 跑自动化反假绿测试审计
-  const testAudit = auditTestFiles(absRepo, testFiles, {
+  // 对全部关联测试跑自动化反假绿测试审计（不因 Markdown 快照截断漏审）
+  const testAudit = auditTestFiles(absRepo, relatedTestFiles, {
     strict: true,
     tier2Mode: projectCfg.auditTests.tier2Mode,
     ignoreRules: projectCfg.auditTests.ignoreRules,
@@ -320,6 +335,7 @@ export function generateBlindAuditPacket(options) {
     omittedSourceFiles,
     testFiles,
     omittedTestFiles,
+    truncatedFiles: omittedSourceFiles.length + omittedTestFiles.length,
     mutationHints,
     testAudit: {
       status: testAudit.status,
@@ -450,14 +466,27 @@ export function verifyBlindAuditReport(reportPath, options = {}) {
       continue;
     }
 
-    // 查看当前行及紧随最多 2 行缩进说明是否包含精确文件路径 + 行号证据
-    const evidenceWindow = [line, lines[i + 1] || "", lines[i + 2] || ""].join(" ");
+    // 查看当前行及紧随最多 2 行缩进非边界续行是否包含精确文件路径 + 行号证据（遇列表项/标题/表格/新缺陷头即停，禁止跨项借用）
+    const evidenceLines = [line];
+    const defectHeadRe =
+      /^[ \t]*(?:([-*]+|\d+\.)|(#{2,6})|(\|))\s*(?:\*\*\s*)?(?:(\[)\s*(P[0-3])(?:(-\d+))?\s*\]|(P[0-3])(?:(-\d+))?\b)/i;
+    for (let k = 1; k <= 2 && i + k < lines.length; k += 1) {
+      const nextLine = lines[i + k];
+      if (!nextLine.trim()) break;
+      if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(nextLine) || /^#{1,6}\s+/.test(nextLine) || /^\s*\|/.test(nextLine)) {
+        break;
+      }
+      if (defectHeadRe.test(nextLine)) break;
+      evidenceLines.push(nextLine);
+    }
+    const evidenceWindow = evidenceLines.join(" ");
     const hasLineEvidence = lineLocRe.test(evidenceWindow);
     openCounts[severity] += 1;
     openFindings.push({
       severity,
       line: i + 1,
       hasLineEvidence,
+      evidenceWindow,
       summary: line.trim().slice(0, 140)
     });
 
@@ -467,6 +496,60 @@ export function verifyBlindAuditReport(reportPath, options = {}) {
         message: `第 ${i + 1} 行的开放态 ${severity} 缺陷缺少精确 '文件:行号' 证据: ${line.trim()}`
       });
     }
+  }
+
+  // 若提供 --repo，则核验每条开放缺陷引用的 file:line 在仓库内真实存在且行号不越界
+  if (options.repoDir) {
+    const rawRepo = path.resolve(options.repoDir);
+    const absRepo = fs.existsSync(rawRepo) ? fs.realpathSync.native(rawRepo) : rawRepo;
+    const isInside = (candidate) => {
+      const rel = path.relative(absRepo, candidate);
+      return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    const lineCountCache = new Map();
+    const refRe =
+      /([^\s`"'()\[\]]+\.[A-Za-z][A-Za-z0-9]{0,7})(?::(\d+)(?:-\d+)?|#L(\d+)(?:-L?\d+)?|`?\s*(?:[\(（]L?(\d+)(?:\s*[-–—~]\s*L?\d+)?[\)）]|第\s*(\d+)(?:\s*[-–—~]\s*\d+)?\s*行|lines?\s+(\d+)(?:\s*[-–—~]\s*\d+)?))/gi;
+    for (const f of openFindings) {
+      for (const rm of f.evidenceWindow.matchAll(refRe)) {
+        const rawPath = rm[1].replace(/^[`"']+|[`"']+$/g, "").replace(/\\/g, "/");
+        if (/:\/\//.test(rawPath)) continue;
+        const lineNum = Number(rm[2] || rm[3] || rm[4] || rm[5] || rm[6]);
+        const candidate = path.resolve(absRepo, rawPath);
+        if (!isInside(candidate) || !fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+          errors.push({
+            code: "hallucinated_evidence",
+            message: `第 ${f.line} 行引用了仓库内不存在或越界的文件证据: ${rawPath}:${lineNum}`
+          });
+          continue;
+        }
+        const realCandidate = fs.realpathSync.native(candidate);
+        if (!isInside(realCandidate)) {
+          errors.push({
+            code: "hallucinated_evidence",
+            message: `第 ${f.line} 行引用的文件越出仓库根边界: ${rawPath}:${lineNum}`
+          });
+          continue;
+        }
+        let totalLines = lineCountCache.get(realCandidate);
+        if (totalLines === undefined) {
+          totalLines = fs.readFileSync(realCandidate, "utf8").split(/\r?\n/).length;
+          lineCountCache.set(realCandidate, totalLines);
+        }
+        if (!Number.isInteger(lineNum) || lineNum < 1 || lineNum > totalLines) {
+          errors.push({
+            code: "hallucinated_evidence",
+            message: `第 ${f.line} 行引用的行号越界 (${rawPath}:${lineNum} > 总行数 ${totalLines})`
+          });
+        }
+      }
+    }
+  }
+
+  if ((verdict === "APPROVE" || verdict === "SHIP") && (openCounts.P0 > 0 || (score !== null && score < minScore))) {
+    errors.push({
+      code: "verdict_inconsistent",
+      message: `盲审裁决 ${verdict} 与现实指标矛盾（score=${score}, minScore=${minScore}, openP0=${openCounts.P0}）。`
+    });
   }
 
   if (verdict === "REJECT" || verdict === "BLOCK") {
@@ -502,7 +585,7 @@ export function verifyBlindAuditReport(reportPath, options = {}) {
     minScore,
     verdict,
     openCounts,
-    openFindings,
+    openFindings: openFindings.map(({ evidenceWindow: _ew, ...rest }) => rest),
     errors,
     exitCode: passed ? 0 : 1
   };
@@ -513,6 +596,7 @@ function main() {
 
   if (args.verify) {
     const res = verifyBlindAuditReport(args.verify, {
+      repoDir: args.repoExplicit ? args.repo : null,
       minScore: args.minScore,
       failOnP0: args.failOnP0,
       failOnP1: args.failOnP1
@@ -537,6 +621,7 @@ function main() {
     changed: args.changed,
     base: args.base,
     maxFileBytes: args.maxFileBytes,
+    maxFiles: args.maxFiles,
     configPath: args.config
   });
 
@@ -556,6 +641,7 @@ function main() {
           omittedSourceFiles: packet.omittedSourceFiles,
           testFiles: packet.testFiles,
           omittedTestFiles: packet.omittedTestFiles,
+          truncatedFiles: packet.truncatedFiles,
           testAudit: packet.testAudit,
           markdownBytes: Buffer.byteLength(packet.markdown, "utf8")
         },

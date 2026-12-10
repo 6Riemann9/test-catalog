@@ -11,6 +11,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { createCleanTestEnv } from "./cli-args.mjs";
 import { analyzeSourceLexemes, LEX_KIND } from "./code-lexer.mjs";
 import { loadProjectConfig } from "./config-loader.mjs";
 import { detectLanguageFamily, matchesAdapterRule } from "./language-registry.mjs";
@@ -21,7 +22,7 @@ import {
   quoteShellArg,
   tryExecFile
 } from "./repo-detect.mjs";
-import { buildLineStarts } from "./text-lines.mjs";
+import { buildLineStarts, stripBom } from "./text-lines.mjs";
 
 export { quoteShellArg };
 
@@ -242,7 +243,158 @@ export function collectChangedFiles(
  * @param {string} repoDir 仓库目录
  * @param {string} relFile 测试文件相对路径
  */
-export function inspectTestFile(repoDir, relFile) {
+const PYTHON_STDLIB_SKIP = new Set([
+  "sys", "os", "re", "json", "math", "time", "typing", "pathlib", "unittest", "pytest",
+  "collections", "itertools", "functools", "dataclasses", "asyncio", "logging", "enum",
+  "abc", "io", "copy", "datetime", "uuid", "random", "hashlib", "subprocess", "tempfile",
+  "shutil", "http", "warnings"
+]);
+
+function stripJsonCommentsAndTrailingCommas(raw) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < raw.length && raw[i] !== "\n") i += 1;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        if (raw[i] === "\n") out += "\n";
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+
+  let clean = "";
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+    if (inString) {
+      clean += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      clean += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j += 1;
+      if (out[j] === "}" || out[j] === "]") continue;
+    }
+    clean += ch;
+  }
+  return clean;
+}
+
+function buildRepoResolutionContext(repoDir) {
+  const absRepo = path.resolve(repoDir);
+  let baseUrl = null;
+  const pathRules = [];
+
+  for (const cfgName of ["tsconfig.json", "jsconfig.json"]) {
+    const cfgPath = path.join(absRepo, cfgName);
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const parsed = JSON.parse(
+        stripJsonCommentsAndTrailingCommas(stripBom(fs.readFileSync(cfgPath, "utf8")))
+      );
+      const co = parsed?.compilerOptions;
+      if (!co || typeof co !== "object") continue;
+      if (typeof co.baseUrl === "string" && co.baseUrl.trim()) {
+        baseUrl = path.posix.normalize(co.baseUrl.trim().replace(/\\/g, "/")).replace(/\/+$/, "");
+      }
+      if (co.paths && typeof co.paths === "object") {
+        const basePrefix = !baseUrl || baseUrl === "." ? "" : `${baseUrl}/`;
+        for (const [pattern, targets] of Object.entries(co.paths)) {
+          if (!Array.isArray(targets)) continue;
+          const starIdx = pattern.indexOf("*");
+          pathRules.push({
+            pattern,
+            starIdx,
+            prefix: starIdx >= 0 ? pattern.slice(0, starIdx) : pattern,
+            suffix: starIdx >= 0 ? pattern.slice(starIdx + 1) : "",
+            targets: targets.map((t) => {
+              const normTarget = String(t).replace(/\\/g, "/").replace(/^\.\//, "");
+              return basePrefix && !normTarget.startsWith(basePrefix)
+                ? path.posix.normalize(`${basePrefix}${normTarget}`)
+                : path.posix.normalize(normTarget);
+            })
+          });
+        }
+      }
+      if (pathRules.length > 0 || baseUrl) break;
+    } catch {
+      // 忽略损坏的 tsconfig/jsconfig
+    }
+  }
+
+  let goModulePrefix = null;
+  const goModPath = path.join(absRepo, "go.mod");
+  if (fs.existsSync(goModPath)) {
+    try {
+      const gm = /^\s*module\s+([^\s]+)/m.exec(stripBom(fs.readFileSync(goModPath, "utf8")));
+      if (gm) goModulePrefix = gm[1].trim();
+    } catch {
+      // 忽略读取失败
+    }
+  }
+
+  const resolveTsAlias = (spec) => {
+    const results = [];
+    for (const rule of pathRules) {
+      if (rule.starIdx < 0) {
+        if (spec === rule.pattern) {
+          for (const tgt of rule.targets) results.push(stripCodeExtension(tgt));
+        }
+      } else if (
+        spec.startsWith(rule.prefix) &&
+        spec.endsWith(rule.suffix) &&
+        spec.length >= rule.prefix.length + rule.suffix.length
+      ) {
+        const captured = spec.slice(rule.prefix.length, spec.length - rule.suffix.length);
+        for (const tgt of rule.targets) {
+          results.push(stripCodeExtension(path.posix.normalize(tgt.replace("*", captured))));
+        }
+      }
+    }
+    if (baseUrl && !spec.startsWith(".") && !spec.startsWith("/") && !spec.includes(":")) {
+      const joined = baseUrl === "." ? spec : path.posix.join(baseUrl, spec);
+      results.push(stripCodeExtension(path.posix.normalize(joined)));
+    }
+    return results;
+  };
+
+  return { baseUrl, pathRules, goModulePrefix, resolveTsAlias };
+}
+
+export function inspectTestFile(repoDir, relFile, repoContext = null) {
   let content = "";
   try {
     content = fs.readFileSync(path.join(repoDir, relFile), "utf8").slice(0, 262144);
@@ -250,6 +402,7 @@ export function inspectTestFile(repoDir, relFile) {
     return { tags: new Set(), covers: [], imports: [], caseIds: [] };
   }
 
+  const ctx = repoContext || buildRepoResolutionContext(repoDir);
   const tags = new Set();
   const caseIds = [];
   const covers = [];
@@ -306,12 +459,18 @@ export function inspectTestFile(repoDir, relFile) {
 
   const imports = [];
   const fileDir = path.posix.dirname(relFile);
-  for (const m of content.matchAll(/(?:from|require\s*\(|import\s*\()\s*["'](\.[^"']+)["']/g)) {
+  // 1. JS/TS：支持 import/export ... from "..."、副作用 import "..."、require("...")、动态 import("...") 与 tsconfig paths 别名
+  for (const m of content.matchAll(/(?:from\s+|import\s+|require\s*\(\s*|import\s*\(\s*)["']([^"']+)["']/g)) {
     if (kinds[m.index] !== LEX_KIND.CODE) continue;
-    const resolved = path.posix.normalize(path.posix.join(fileDir, m[1]));
-    imports.push(stripCodeExtension(resolved));
+    const spec = m[1];
+    if (spec.startsWith(".")) {
+      const resolved = path.posix.normalize(path.posix.join(fileDir, spec));
+      imports.push(stripCodeExtension(resolved));
+    } else if (ctx.pathRules.length > 0 || ctx.baseUrl) {
+      imports.push(...ctx.resolveTsAlias(spec));
+    }
   }
-  // 解析 Python 相对导入（from .foo import bar）及绝对模块导入（from pkg.mod import fn / import pkg.mod）
+  // 2. Python 相对导入、多段绝对导入与单段同目录/src 模块导入
   if (relFile.endsWith(".py")) {
     for (const m of masked.matchAll(/^\s*from\s+(\.+)([A-Za-z0-9_.]+)?\s+import\b/gm)) {
       const dots = m[1].length;
@@ -335,6 +494,49 @@ export function inspectTestFile(repoDir, relFile) {
         imports.push(parentMod, `src/${parentMod}`);
       }
     }
+    for (const m of masked.matchAll(/^\s*(?:from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import\b|import\s+([A-Za-z_][A-Za-z0-9_]*)(?=\s*(?:$|,|#|\bas\b)))/gm)) {
+      const modName = m[1] || m[2];
+      if (!modName || PYTHON_STDLIB_SKIP.has(modName)) continue;
+      imports.push(modName, `src/${modName}`);
+      if (fileDir && fileDir !== ".") {
+        imports.push(`${fileDir}/${modName}`);
+      }
+    }
+  }
+  // 3. Rust use crate::foo / mod bar; 解析
+  if (relFile.endsWith(".rs")) {
+    for (const m of masked.matchAll(/\buse\s+crate::([A-Za-z0-9_:]+)/g)) {
+      const segs = m[1].split("::").filter(Boolean);
+      if (segs.length === 0) continue;
+      imports.push(`src/${segs.join("/")}`, `src/${segs[0]}`, `src/${segs[0]}/mod`);
+      if (segs.length > 1) {
+        const modSlice = segs.slice(0, -1).join("/");
+        imports.push(`src/${modSlice}`, `src/${modSlice}/mod`);
+      }
+    }
+    for (const m of masked.matchAll(/^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;/gm)) {
+      const modName = m[1];
+      const prefix = fileDir === "." ? "" : `${fileDir}/`;
+      imports.push(`${prefix}${modName}`, `${prefix}${modName}/mod`, `src/${modName}`, `src/${modName}/mod`);
+    }
+  }
+  // 4. Go go.mod 模块包导入解析
+  if (relFile.endsWith(".go") && ctx.goModulePrefix) {
+    const goImportRe = /\bimport\s*(?:\(([^)]*)\)|(?:[A-Za-z0-9_.]+)?\s*"([^"]+)")/g;
+    for (const m of content.matchAll(goImportRe)) {
+      if (kinds[m.index] !== LEX_KIND.CODE) continue;
+      const specs = m[2]
+        ? [m[2]]
+        : [...String(m[1] || "").matchAll(/"([^"]+)"/g)].map((sm) => sm[1]);
+      for (const spec of specs) {
+        if (spec === ctx.goModulePrefix) {
+          imports.push(".*");
+        } else if (spec.startsWith(`${ctx.goModulePrefix}/`)) {
+          const pkgRel = spec.slice(ctx.goModulePrefix.length + 1).replace(/\/+$/, "");
+          if (pkgRel) imports.push(`${pkgRel}/*`, pkgRel);
+        }
+      }
+    }
   }
 
   return { tags, covers: [...new Set(covers)], imports: [...new Set(imports)], caseIds: [...new Set(caseIds)] };
@@ -343,12 +545,13 @@ export function inspectTestFile(repoDir, relFile) {
 /**
  * 计算单份测试文件对当前变更/目标集合的命中原因（Windows 下支持大小写无关路径比对）
  */
-export function scoreTestMatch(repoDir, relFile, isE2e, changedFiles, changedStems, changedNoExt) {
-  const meta = inspectTestFile(repoDir, relFile);
+export function scoreTestMatch(repoDir, relFile, isE2e, changedFiles, changedStems, changedNoExt, repoContext = null) {
+  const meta = inspectTestFile(repoDir, relFile, repoContext);
   const reasons = [];
   const normCmp = (p) => (process.platform === "win32" ? String(p).toLowerCase() : String(p));
   const changedFileSet = new Set(changedFiles.map(normCmp));
   const changedNoExtSet = new Set([...changedNoExt].map(normCmp));
+  const changedDirSet = new Set(changedFiles.map((cf) => normCmp(path.posix.dirname(cf))));
 
   if (changedFileSet.has(normCmp(relFile))) {
     reasons.push("changed-test-file");
@@ -361,6 +564,18 @@ export function scoreTestMatch(repoDir, relFile, isE2e, changedFiles, changedSte
 
   for (const imp of meta.imports) {
     const normImp = normCmp(imp);
+    if (normImp.endsWith("/*")) {
+      const dirKey = normImp === ".*" ? "." : normImp.slice(0, -2);
+      if (changedDirSet.has(dirKey)) {
+        reasons.push(`import-match:${imp}`);
+        break;
+      }
+      continue;
+    }
+    if (normImp === ".*" && changedDirSet.has(".")) {
+      reasons.push(`import-match:${imp}`);
+      break;
+    }
     if (
       changedNoExtSet.has(normImp) ||
       changedNoExtSet.has(`${normImp}/index`) ||
@@ -847,11 +1062,12 @@ export function selectTestsForRepo(repoDir, options = {}) {
   );
   const changedNoExt = new Set(changedFiles.map(stripCodeExtension));
 
+  const repoContext = buildRepoResolutionContext(absRepo);
   const unitScored = recon.assets.unitTests.map((f) =>
-    scoreTestMatch(absRepo, f, false, changedFiles, changedStems, changedNoExt)
+    scoreTestMatch(absRepo, f, false, changedFiles, changedStems, changedNoExt, repoContext)
   );
   const e2eScored = recon.assets.e2eSpecs.map((f) =>
-    scoreTestMatch(absRepo, f, true, changedFiles, changedStems, changedNoExt)
+    scoreTestMatch(absRepo, f, true, changedFiles, changedStems, changedNoExt, repoContext)
   );
 
   let selectedUnit = [];
@@ -930,9 +1146,8 @@ export function runCommands(repoDir, commands, options = {}) {
     logStream.write("[select-tests] --run: 当前无关联测试命令需执行。\n");
     return 0;
   }
-  const cleanEnv = { ...process.env };
-  // 移除 NODE_TEST_CONTEXT，防止从 node --test 内部调用子 node --test 时被跳过并误报退出码 0
-  delete cleanEnv.NODE_TEST_CONTEXT;
+  const cleanEnv = createCleanTestEnv();
+  if (!cleanEnv.CI) cleanEnv.CI = "true";
 
   for (const cmd of commands) {
     logStream.write(`[select-tests] EXEC: ${cmd}\n`);

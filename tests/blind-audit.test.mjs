@@ -521,3 +521,88 @@ test("v3.0 八轮盲审回归：tier2Mode 透传、Rust 内联测试保留源码
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v3.1 盲审加固：禁止跨行借用兄弟行证据、--verify --repo 实盘核验幻觉证据、裁决矛盾检测与 --max-files 全量审计", () => {
+  const tmp = makeTmpDir("tc-ba-v31-");
+  try {
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "a.mjs"), "export const a = 1;\nexport const b = 2;\n");
+
+    // 1. 紧邻兄弟列表项的 `[P2] src/a.mjs:1` 绝不能被上一行无行号的 `[P1]` 借走
+    const borrowReport = path.join(tmp, "borrow.md");
+    fs.writeFileSync(
+      borrowReport,
+      [
+        "# 独立盲审报告",
+        "- 总分: 88 / 100",
+        "- 裁决: CONDITIONAL",
+        "- 已核查文件: `src/a.mjs`",
+        "- [P1] 未说明行号的逻辑漏洞",
+        "- [P2] `src/a.mjs:1` 下一条列表项里的文件行号"
+      ].join("\n"),
+      "utf8"
+    );
+    const borrowRes = verifyBlindAuditReport(borrowReport, { minScore: 80, failOnP1: true });
+    assert.equal(borrowRes.status, "FAIL");
+    assert.equal(borrowRes.errors.some((e) => e.code === "evidence_missing"), true);
+
+    // 2. --verify --repo 拦截不存在文件、越界路径、越界行号，及 APPROVE + P0/低分矛盾
+    const hallucinatedReport = path.join(tmp, "hallucinated.md");
+    fs.writeFileSync(
+      hallucinatedReport,
+      [
+        "# 独立盲审报告",
+        "- 总分: 75 / 100",
+        "- 裁决: APPROVE",
+        "- 已核查文件: `src/a.mjs`",
+        "- [P0] `src/ghost.mjs:5` 不存在的文件",
+        "- [P1] `src/a.mjs:99` 行号超出总行数",
+        "- [P1] `../outside.mjs:1` 越界路径",
+        "- [P2] `src/a.mjs:2` 合法真实行号"
+      ].join("\n"),
+      "utf8"
+    );
+    const cliVerify = spawnSync(
+      process.execPath,
+      [
+        path.join(repoRoot, "scripts", "blind-audit.mjs"),
+        "--verify",
+        hallucinatedReport,
+        "--repo",
+        tmp,
+        "--min-score",
+        "80",
+        "--json"
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliVerify.status, 1);
+    const parsedVerify = JSON.parse(cliVerify.stdout);
+    const hallucinatedErrs = parsedVerify.errors.filter((e) => e.code === "hallucinated_evidence");
+    assert.equal(hallucinatedErrs.length, 3);
+    assert.equal(parsedVerify.errors.some((e) => e.code === "verdict_inconsistent"), true);
+
+    // 3. --max-files 2 限制快照数并输出 truncatedFiles，但 auditTestFiles 仍全量审计所有关联测试
+    fs.writeFileSync(path.join(tmp, "package.json"), JSON.stringify({ name: "ba-max", type: "module" }));
+    fs.writeFileSync(path.join(tmp, "src", "b.mjs"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(tmp, "src", "c.mjs"), "export const y = 2;\n");
+    fs.writeFileSync(path.join(tmp, "tests", "t1.test.mjs"), 'test("ok1", () => { expect(val1).toBe(1); });\n');
+    fs.writeFileSync(path.join(tmp, "tests", "t2.test.mjs"), 'test("ok2", () => { expect(val2).toBe(2); });\n');
+    fs.writeFileSync(
+      path.join(tmp, "tests", "t3.test.mjs"),
+      '// @covers src/a.mjs\ntest("empty3", () => { const z = 1; void z; });\n'
+    );
+    const pkt = generateBlindAuditPacket({
+      repoDir: tmp,
+      changed: "src/a.mjs,src/b.mjs,src/c.mjs,tests/t1.test.mjs,tests/t2.test.mjs,tests/t3.test.mjs",
+      maxFiles: 2
+    });
+    assert.equal(pkt.sourceFiles.length, 2);
+    assert.equal(pkt.testFiles.length, 2);
+    assert.equal(pkt.truncatedFiles, 2);
+    assert.equal(pkt.testAudit.errors >= 1, true, "截断至前 2 个快照文件时，第 3 个关联测试 t3 仍应被 auditTestFiles 检出 FG01");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

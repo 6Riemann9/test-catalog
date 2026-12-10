@@ -264,3 +264,111 @@ test("对本仓库自身狗食校验：不再误把字符串夹具中的注解�
     ["tests/validate-catalog.test.mjs"]
   );
 });
+
+test("v3.1 选测解析加固：tsconfig paths 含 /* 不误清注释、副作用/re-export、Python 单段、Rust crate/mod、Go go.mod 与 --fail-on-empty", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-sel-v31-"));
+  try {
+    // 1. JS/TS + JSONC tsconfig paths（含 `"@/*"` 内 `/*` 字符）+ 副作用导入 + re-export
+    const tsRepo = path.join(tmp, "ts-app");
+    fs.mkdirSync(path.join(tsRepo, "src", "auth"), { recursive: true });
+    fs.mkdirSync(path.join(tsRepo, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(tsRepo, "package.json"), JSON.stringify({ name: "ts-alias", devDependencies: { vitest: "^3.0.0" } }));
+    fs.writeFileSync(
+      path.join(tsRepo, "tsconfig.json"),
+      [
+        "{",
+        "  // line comment",
+        '  "compilerOptions": {',
+        '    "baseUrl": ".",',
+        '    "paths": {',
+        '      "@/*": ["./src/*"],',
+        "    },",
+        "  },",
+        "}"
+      ].join("\n")
+    );
+    fs.writeFileSync(path.join(tsRepo, "src", "auth", "token.ts"), "export const issue = () => 1;\n");
+    fs.writeFileSync(path.join(tsRepo, "tests", "setup.ts"), "export const ready = true;\n");
+    fs.writeFileSync(path.join(tsRepo, "src", "bar.ts"), "export const bar = 2;\n");
+    fs.writeFileSync(path.join(tsRepo, "src", "orphan.ts"), "export const orphan = 3;\n");
+    fs.writeFileSync(
+      path.join(tsRepo, "tests", "suite.test.ts"),
+      [
+        'import "./setup";',
+        'import { issue } from "@/auth/token";',
+        'export { bar } from "../src/bar";',
+        'test("alias", () => { expect(issue() + bar).toBe(3); });'
+      ].join("\n")
+    );
+    const tsHit1 = JSON.parse(
+      execFileSync("node", [selectBin, "--repo", tsRepo, "--tier", "T0", "--target", "src/auth/token.ts", "--json"], {
+        encoding: "utf8"
+      })
+    );
+    assert.equal(tsHit1.selectedUnitTests.some((u) => u.file === "tests/suite.test.ts"), true);
+    const tsHit2 = JSON.parse(
+      execFileSync("node", [selectBin, "--repo", tsRepo, "--tier", "T0", "--target", "src/bar.ts", "--json"], {
+        encoding: "utf8"
+      })
+    );
+    assert.equal(tsHit2.selectedUnitTests.some((u) => u.file === "tests/suite.test.ts"), true);
+
+    // 2. --fail-on-empty 仅当选测与命令均为空时退出码 3
+    const emptyRepo = path.join(tmp, "empty-app");
+    fs.mkdirSync(path.join(emptyRepo, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(emptyRepo, "docs", "note.md"), "# note\n");
+    const emptyCli = spawnSync(
+      "node",
+      [selectBin, "--repo", emptyRepo, "--tier", "T0", "--target", "docs/note.md", "--fail-on-empty"],
+      { encoding: "utf8" }
+    );
+    assert.equal(emptyCli.status, 3);
+
+    // 3. Python 单段导入
+    const pyRepo = path.join(tmp, "py-app");
+    fs.mkdirSync(path.join(pyRepo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(pyRepo, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(pyRepo, "pyproject.toml"), "[project]\nname = 'py-app'\n");
+    fs.writeFileSync(path.join(pyRepo, "src", "helper.py"), "def fn(): return 1\n");
+    fs.writeFileSync(path.join(pyRepo, "tests", "test_entry.py"), "from helper import fn\ndef test_a(): assert fn() == 1\n");
+    const pyHit = JSON.parse(
+      execFileSync("node", [selectBin, "--repo", pyRepo, "--tier", "T0", "--target", "src/helper.py", "--json"], {
+        encoding: "utf8"
+      })
+    );
+    assert.equal(pyHit.selectedUnitTests.some((u) => u.file === "tests/test_entry.py"), true);
+
+    // 4. Rust use crate::... 与 mod ...;
+    const rsRepo = path.join(tmp, "rs-app");
+    fs.mkdirSync(path.join(rsRepo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(rsRepo, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(rsRepo, "Cargo.toml"), '[package]\nname = "rs_app"\nversion = "0.1.0"\n');
+    fs.writeFileSync(path.join(rsRepo, "src", "pricing.rs"), "pub fn p() -> i32 { 1 }\n");
+    fs.writeFileSync(path.join(rsRepo, "tests", "integration_test.rs"), "use crate::pricing::p;\n#[test]\nfn it() { assert_eq!(p(), 1); }\n");
+    const rsHit = JSON.parse(
+      execFileSync("node", [selectBin, "--repo", rsRepo, "--tier", "T0", "--target", "src/pricing.rs", "--json"], {
+        encoding: "utf8"
+      })
+    );
+    assert.equal(rsHit.selectedUnitTests.some((u) => u.file === "tests/integration_test.rs"), true);
+
+    // 5. Go go.mod 模块路径包匹配
+    const goRepo = path.join(tmp, "go-app");
+    fs.mkdirSync(path.join(goRepo, "internal", "pay"), { recursive: true });
+    fs.mkdirSync(path.join(goRepo, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(goRepo, "go.mod"), "module example.com/shop\n\ngo 1.22\n");
+    fs.writeFileSync(path.join(goRepo, "internal", "pay", "charge.go"), "package pay\nfunc Charge() int { return 1 }\n");
+    fs.writeFileSync(
+      path.join(goRepo, "tests", "checkout_test.go"),
+      'package tests\nimport (\n  "example.com/shop/internal/pay"\n)\nfunc TestPay() { _ = pay.Charge() }\n'
+    );
+    const goHit = JSON.parse(
+      execFileSync("node", [selectBin, "--repo", goRepo, "--tier", "T0", "--target", "internal/pay/charge.go", "--json"], {
+        encoding: "utf8"
+      })
+    );
+    assert.equal(goHit.selectedUnitTests.some((u) => u.file === "tests/checkout_test.go"), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

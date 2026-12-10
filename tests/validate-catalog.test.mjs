@@ -6,6 +6,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  validateCatalogFile,
+  validateLedgerFile,
+  validateSignoffFile
+} from "../scripts/validate-catalog.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const skillRoot = path.resolve(__dirname, "..");
@@ -470,5 +475,65 @@ test("v3.0 八轮盲审回归：仓库内指向仓外的符号/Junction 链接�
     assert.equal(nestedErrText.includes("引用路径不存在"), false);
   } finally {
     fs.rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+test("v3.1 台账校验加固：卡片内嵌表格不提前截断实证标签、BUG-xx 非法严重度报错且导出函数可编程调用", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tc-val-v31-"));
+  try {
+    const embeddedTableLedger = path.join(tmp, "LEDGER-EMBED.md");
+    fs.writeFileSync(
+      embeddedTableLedger,
+      [
+        "# 缺陷审计台账",
+        "## §1.1 验证清单",
+        "| 验证维度 | 范围 | 结果 |",
+        "|---|---|---|",
+        "| 核心回归 | auth | Fail (1) |",
+        "",
+        "### `[BUG-01]` 支付金额精度异常",
+        "| 输入 | 期望 | 实际 |",
+        "|---|---|---|",
+        "| 0.1+0.2 | 0.30 | 0.30000000000000004 |",
+        "",
+        "- **级别**：P1",
+        "- **[单测实锤]** 复现单测通过边界核验"
+      ].join("\n"),
+      "utf8"
+    );
+    const ledgerOk = validateLedgerFile(
+      embeddedTableLedger,
+      { baseScore: 100, passThreshold: 60, penalties: { P0: 30, P1: 15, P2: 5, P3: 1 } },
+      true,
+      false
+    );
+    assert.equal(ledgerOk.errors.length, 0, ledgerOk.errors.join("\n"));
+    assert.equal(ledgerOk.summary.totalDefects, 1);
+
+    const badSevLedger = path.join(tmp, "LEDGER-BADSEV.md");
+    fs.writeFileSync(
+      badSevLedger,
+      [
+        "# 缺陷审计台账",
+        "## §1.1 验证清单",
+        "| 验证维度 | 范围 | 结果 |",
+        "|---|---|---|",
+        "| 核心回归 | auth | Fail (1) |",
+        "",
+        "| ID | 级别 | 描述 | 实证 | 状态 |",
+        "|---|---|---|---|---|",
+        "| `BUG-99` | HIGH | 非标准严重度 | `[单测实锤]` | OPEN |"
+      ].join("\n"),
+      "utf8"
+    );
+    const cliBadSev = runValidate(["--ledger", badSevLedger, "--strict", "--json"]);
+    assert.equal(cliBadSev.status, 1);
+    const parsedBad = JSON.parse(cliBadSev.stdout);
+    assert.equal(parsedBad.errors.some((e) => e.includes("非法")), true);
+
+    assert.equal(typeof validateCatalogFile, "function");
+    assert.equal(typeof validateSignoffFile, "function");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

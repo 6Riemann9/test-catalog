@@ -81,6 +81,7 @@ export interface ContrastResult {
   isLargeText: boolean;
   passAA: boolean;
   effectiveOpacity: number;
+  hasBackgroundImage: boolean;
 }
 
 export interface RawI18nOptions {
@@ -92,6 +93,8 @@ export interface RawI18nOptions {
   ignorePatterns?: RegExp[];
   /** 是否启用通用三段点号正则（默认 false，防止误杀代码片段与域名） */
   enableGenericPattern?: boolean;
+  /** 是否同步扫描可见控件的 placeholder / aria-label / title 属性，默认 true */
+  checkAttributes?: boolean;
 }
 
 export interface ErrorCollectorOptions {
@@ -320,6 +323,7 @@ export async function assertNoRawI18nKeys(
     flags: re.flags.replace(/g/g, "")
   }));
   const enableGeneric = Boolean(options.enableGenericPattern);
+  const checkAttributes = options.checkAttributes !== false;
 
   const leaked = await page.evaluate(
     (payload: {
@@ -329,6 +333,7 @@ export async function assertNoRawI18nKeys(
       ignoreDefs: Array<{ source: string; flags: string }>;
       ignoredTldSource: string;
       enableGeneric: boolean;
+      checkAttributes: boolean;
     }) => {
       const {
         prefixGroup: pg,
@@ -336,7 +341,8 @@ export async function assertNoRawI18nKeys(
         customFlags: cf,
         ignoreDefs: ig,
         ignoredTldSource,
-        enableGeneric: gen
+        enableGeneric: gen,
+        checkAttributes: scanAttrs
       } = payload;
       const root = document.body;
       if (!root) return [];
@@ -351,31 +357,56 @@ export async function assertNoRawI18nKeys(
         "KBD",
         "SAMP"
       ]);
+      const visCache = new WeakMap<Element, boolean>();
+      const isElVisible = (nodeEl: Element | null): boolean => {
+        if (!nodeEl) return true;
+        const cached = visCache.get(nodeEl);
+        if (cached !== undefined) return cached;
+        let ok = true;
+        if (ignoredTags.has(nodeEl.tagName)) {
+          ok = false;
+        } else if (nodeEl.hasAttribute && nodeEl.hasAttribute("hidden")) {
+          ok = false;
+        } else if (typeof getComputedStyle === "function") {
+          const csStyle = getComputedStyle(nodeEl);
+          if (
+            csStyle.display === "none" ||
+            csStyle.visibility === "hidden" ||
+            csStyle.visibility === "collapse"
+          ) {
+            ok = false;
+          }
+        }
+        if (ok && nodeEl.parentElement) {
+          ok = isElVisible(nodeEl.parentElement);
+        }
+        visCache.set(nodeEl, ok);
+        return ok;
+      };
+
       const parts: string[] = [];
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
-          let cur: Element | null = node.parentElement;
-          while (cur) {
-            if (ignoredTags.has(cur.tagName)) return NodeFilter.FILTER_REJECT;
-            if (cur.hasAttribute && cur.hasAttribute("hidden")) return NodeFilter.FILTER_REJECT;
-            if (typeof getComputedStyle === "function") {
-              const csStyle = getComputedStyle(cur);
-              if (
-                csStyle.display === "none" ||
-                csStyle.visibility === "hidden" ||
-                csStyle.visibility === "collapse"
-              ) {
-                return NodeFilter.FILTER_REJECT;
-              }
-            }
-            cur = cur.parentElement;
-          }
-          return NodeFilter.FILTER_ACCEPT;
+          return isElVisible(node.parentElement)
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_REJECT;
         }
       });
       let n: Node | null;
       while ((n = walker.nextNode())) {
         if (n.nodeValue) parts.push(n.nodeValue);
+      }
+
+      if (scanAttrs && typeof root.querySelectorAll === "function") {
+        const attrNodes = root.querySelectorAll("[placeholder], [aria-label], [title]");
+        for (let ai = 0; ai < attrNodes.length; ai += 1) {
+          const attrEl = attrNodes[ai];
+          if (!isElVisible(attrEl)) continue;
+          for (const attrName of ["placeholder", "aria-label", "title"]) {
+            const val = attrEl.getAttribute?.(attrName);
+            if (val) parts.push(val);
+          }
+        }
       }
       const text = parts.join(" ");
 
@@ -419,7 +450,8 @@ export async function assertNoRawI18nKeys(
       customFlags,
       ignoreDefs,
       ignoredTldSource: DEFAULT_IGNORED_TLD_RE.source,
-      enableGeneric
+      enableGeneric,
+      checkAttributes
     }
   );
 
@@ -513,14 +545,47 @@ export async function assertNotObscured(
           ? (rootNode as unknown as { elementsFromPoint: (px: number, py: number) => Element[] })
           : document;
       const stack = rootWithHit.elementsFromPoint ? rootWithHit.elementsFromPoint(x, y) : [];
-      if (stack.length === 0) continue;
-      const top = stack[0];
-      // 若命中点最顶层既不是自己也不是自身子元素（包含落入父级背景之后的情形），即属于被遮挡
-      if (top !== el && !el.contains(top)) {
+      if (stack.length > 0) {
+        const top = stack[0];
+        // 若命中点最顶层既不是自己也不是自身子元素（包含落入父级背景之后的情形），即属于被遮挡
+        if (top !== el && !el.contains(top)) {
+          covered += 1;
+          if (idx === 0) centerBlocked = true;
+          const idAttr = (top.getAttribute && top.getAttribute("data-testid")) || top.id;
+          blockers.add(`${top.tagName.toLowerCase()}${idAttr ? `#${idAttr}` : ""}`);
+          continue;
+        }
+      }
+
+      // 若目标在 Shadow DOM 内，继续沿着 shadowHost 向上核验外层 document / 祖先 ShadowRoot 是否被全局遮罩盖住
+      let curRoot: Node | null = rootNode as Node | null;
+      let hostBlocked = false;
+      for (let depth = 0; depth < 8 && curRoot && "host" in curRoot; depth += 1) {
+        const hostEl = (curRoot as ShadowRoot).host;
+        if (!hostEl) break;
+        const outerRoot = typeof hostEl.getRootNode === "function" ? hostEl.getRootNode() : document;
+        const outerHit =
+          outerRoot &&
+          typeof (outerRoot as unknown as { elementsFromPoint?: unknown }).elementsFromPoint === "function"
+            ? (outerRoot as unknown as { elementsFromPoint: (px: number, py: number) => Element[] })
+            : document;
+        const outerStack = outerHit.elementsFromPoint ? outerHit.elementsFromPoint(x, y) : [];
+        if (outerStack.length > 0) {
+          const outerTop = outerStack[0];
+          const sameOrChild =
+            outerTop === hostEl || (typeof hostEl.contains === "function" && hostEl.contains(outerTop));
+          if (!sameOrChild) {
+            hostBlocked = true;
+            const idAttr = (outerTop.getAttribute && outerTop.getAttribute("data-testid")) || outerTop.id;
+            blockers.add(`shadow-host-blocked:${outerTop.tagName.toLowerCase()}${idAttr ? `#${idAttr}` : ""}`);
+            break;
+          }
+        }
+        curRoot = outerRoot as Node | null;
+      }
+      if (hostBlocked) {
         covered += 1;
         if (idx === 0) centerBlocked = true;
-        const idAttr = (top.getAttribute && top.getAttribute("data-testid")) || top.id;
-        blockers.add(`${top.tagName.toLowerCase()}${idAttr ? `#${idAttr}` : ""}`);
       }
     }
 
@@ -816,10 +881,15 @@ export async function measureElementContrast(
     }
 
     // 准确模拟 CSS 离屏分层透明度合并：从自身 (i=0) 向外逐层复合背景并同步应用每一层的 opacity
+    const hasNonNoneBgImage = (cs: CSSStyleDeclaration): boolean => {
+      const bi = cs.backgroundImage;
+      return Boolean(bi && bi !== "none" && bi.trim() !== "");
+    };
     const selfStyle = chain[0].cs;
     const selfOp = parseOpacity(selfStyle.opacity);
     const selfBg = parseCssColor(selfStyle.backgroundColor);
     const selfFg = parseCssColor(selfStyle.color);
+    let hasBackgroundImage = hasNonNoneBgImage(selfStyle);
 
     let bgLayer: [number, number, number, number] = [selfBg[0], selfBg[1], selfBg[2], selfBg[3] * selfOp];
     const selfFgOverBg = compositeOver(selfFg, selfBg);
@@ -832,6 +902,9 @@ export async function measureElementContrast(
 
     for (let i = 1; i < chain.length; i += 1) {
       const ancStyle = chain[i].cs;
+      if (bgLayer[3] < 0.99 && hasNonNoneBgImage(ancStyle)) {
+        hasBackgroundImage = true;
+      }
       const ancBg = parseCssColor(ancStyle.backgroundColor);
       const ancOp = parseOpacity(ancStyle.opacity);
       const mergedBg = compositeOver(bgLayer, ancBg);
@@ -869,7 +942,8 @@ export async function measureElementContrast(
       fontSizePx,
       isLargeText,
       passAA: ratio >= threshold,
-      effectiveOpacity: Number(effectiveOpacity.toFixed(3))
+      effectiveOpacity: Number(effectiveOpacity.toFixed(3)),
+      hasBackgroundImage
     };
   });
 }
@@ -882,9 +956,12 @@ export async function assertElementContrastAA(
 ): Promise<ContrastResult> {
   const res = await measureElementContrast(page, locator);
   const required = res.isLargeText ? 3.0 : 4.5;
+  const bgImageHint = res.hasBackgroundImage
+    ? "（检测到 CSS background-image/渐变底，建议结合截图人工复核）"
+    : "";
   assertInvariant(
     res.passAA,
-    `[对比度不足] ${label}: ratio=${res.ratio}:1 < ${required}:1 (fg=${res.fg}, bg=${res.bg}, size=${res.fontSizePx}px, opacity=${res.effectiveOpacity})`,
+    `[对比度不足] ${label}: ratio=${res.ratio}:1 < ${required}:1 (fg=${res.fg}, bg=${res.bg}, size=${res.fontSizePx}px, opacity=${res.effectiveOpacity})${bgImageHint}`,
     "contrast",
     res as unknown as Record<string, unknown>
   );

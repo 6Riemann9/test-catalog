@@ -129,3 +129,21 @@ test("removeJunctionOrSymlinkSafely 正确清理真实链接、悬空软链，�
     assert.equal(fs.existsSync(tmpDir), false);
   }
 });
+
+test("worst-case-payloads.json v3.1 安全占位格式（无真实密钥前缀）与完整边界载荷", () => {
+  const payloadUrl = new URL("../resources/worst-case-payloads.json", import.meta.url);
+  const data = JSON.parse(fs.readFileSync(payloadUrl, "utf8"));
+  assert.equal(data.version, "3.1.0");
+  assert.deepEqual(Object.keys(data.fakeSecrets), [
+    "openaiStylePlaceholder",
+    "githubPatPlaceholder",
+    "awsAccessKeyPlaceholder",
+    "bearerPlaceholder",
+    "pemBlockPlaceholder"
+  ]);
+  const joinedSecrets = Object.values(data.fakeSecrets).join("\n");
+  assert.equal(/\bsk-proj-|\bghp_|\bAKIA[0-9A-Z]{16}/.test(joinedSecrets), false);
+  assert.equal(joinedSecrets.includes("dummy-test-fixture-"), true);
+  assert.equal(Array.isArray(data.prototypePollution) && data.prototypePollution.length >= 3, true);
+  assert.equal(Array.isArray(data.windowsReservedNames) && data.windowsReservedNames.includes("CON"), true);
+});

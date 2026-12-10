@@ -1,6 +1,6 @@
 {
   "$schema_note": "跨语言通用极端载荷夹具库（Python / Go / Rust / Java / C# / PHP / Ruby / JS / TS 可直接解析消费）",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "extremeStrings": {
     "empty": "",
     "whitespaceOnly": "   \t\r\n  ",
@@ -31,11 +31,26 @@
     -9007199254740991
   ],
   "fakeSecrets": {
-    "openaiStylePlaceholder": "sk-proj-FAKE0000000000000000000000000000000000000000",
-    "githubPatPlaceholder": "ghp_FAKE0000000000000000000000000000000000",
-    "awsAccessKeyPlaceholder": "AKIAIOSFODNN7EXAMPLE",
-    "bearerPlaceholder": "Bearer FAKE_JWT_HEADER.FAKE_PAYLOAD.FAKE_SIGNATURE"
+    "openaiStylePlaceholder": "dummy-test-fixture-openai-key-000000000000",
+    "githubPatPlaceholder": "dummy-test-fixture-github-token-0000000000",
+    "awsAccessKeyPlaceholder": "dummy-test-fixture-aws-access-key-000000",
+    "bearerPlaceholder": "Bearer dummy-test-fixture-jwt.payload.signature",
+    "pemBlockPlaceholder": "-----BEGIN TEST FIXTURE PRIVATE KEY-----\nTEST_FIXTURE_ONLY_NOT_REAL_KEY_MATERIAL\n-----END TEST FIXTURE PRIVATE KEY-----"
   },
+  "prototypePollution": [
+    "{\"__proto__\":{\"polluted\":true}}",
+    "{\"constructor\":{\"prototype\":{\"isAdmin\":true}}}",
+    "__proto__.polluted=1"
+  ],
+  "windowsReservedNames": [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "LPT1.txt",
+    "trailing-dot."
+  ],
   "corruptedJsonlLines": [
     "{\"ok\":true,\"step\":1}",
     "{broken-json-missing-quote: true",

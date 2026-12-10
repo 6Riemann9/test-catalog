@@ -259,12 +259,19 @@ test("assertNotObscured 准确检出祖先遮挡与中心 40% 遮挡；裁切探
     let hitMode = "ancestor-behind";
     const smallBadge = new FakeEl("span", { left: 0, top: 0, right: 10, bottom: 10, width: 10, height: 10 }, {}, relWrap);
     smallBadge.id = "badge";
+    const outerModal = new FakeEl("div", { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }, { position: "fixed" }, docEl);
+    outerModal.id = "global-modal";
+
+    const shadowInViewHost = new FakeEl("my-card", { left: 0, top: 0, right: 400, bottom: 200, width: 400, height: 200 }, { position: "relative" }, docEl);
+    const shadowInViewBtn = new FakeEl("button", { left: 20, top: 20, right: 120, bottom: 60, width: 100, height: 40 }, { position: "relative" }, null);
 
     globalThis.getComputedStyle = (el) => el._style || {};
     globalThis.window = { innerWidth: 800, innerHeight: 600 };
     globalThis.document = {
       documentElement: docEl,
       elementsFromPoint: (x, y) => {
+        if (hitMode === "shadow-clear") return [shadowInViewHost, docEl];
+        if (hitMode === "shadow-outer-modal") return [outerModal, shadowInViewHost, docEl];
         if (hitMode === "ancestor-behind") return [staticCard, absMenu];
         if (hitMode === "center-only") {
           // 中心点 (80, 60) 被 smallBadge 遮住，其余四角未被挡
@@ -281,10 +288,9 @@ test("assertNotObscured 准确检出祖先遮挡与中心 40% 遮挡；裁切探
     const clipRes = await assertNotClippedByOverflowAncestor(page, menuLoc, "下拉菜单", 0.95);
     assert.equal(clipRes.visibleRatio, 1);
 
-    // 2. Shadow DOM + 长页面下方元素：关闭视口检查后应在 contain:paint 内部完好可见；且视口内 Shadow DOM 元素优先用 root.elementsFromPoint 检测不误报
+    // 2. Shadow DOM + 长页面下方元素：关闭视口检查后应在 contain:paint 内部完好可见；且视口内 Shadow DOM 需同时通过内层与外层 host 核验
     let shadowRootHitCount = 0;
-    const shadowInViewHost = new FakeEl("my-card", { left: 0, top: 0, right: 400, bottom: 200, width: 400, height: 200 }, { position: "relative" }, docEl);
-    const shadowInViewBtn = new FakeEl("button", { left: 20, top: 20, right: 120, bottom: 60, width: 100, height: 40 }, { position: "relative" }, null);
+    shadowInViewHost._root = docEl;
     shadowInViewBtn._root = {
       host: shadowInViewHost,
       elementsFromPoint: () => {
@@ -299,12 +305,24 @@ test("assertNotObscured 准确检出祖先遮挡与中心 40% 遮挡；裁切探
     });
     assert.equal(shadowClip.visibleRatio, 1);
 
+    hitMode = "shadow-clear";
     const shadowViewLoc = createMockLocator({ x: 20, y: 20, width: 100, height: 40 }, { handle: shadowInViewBtn });
     const shadowOcc = await assertNotObscured(page, shadowViewLoc, "Shadow内按钮");
     assert.equal(shadowOcc.obscured, false);
     assert.equal(shadowRootHitCount > 0, true);
 
+    // 2.5 外层全局 modal 遮住 shadowHost 时必须报遮挡
+    hitMode = "shadow-outer-modal";
+    await assert.rejects(
+      () => assertNotObscured(page, shadowViewLoc, "外层被Modal盖住的Shadow按钮"),
+      (err) =>
+        err instanceof UiInvariantError &&
+        err.rule === "occlusion" &&
+        err.message.includes("shadow-host-blocked")
+    );
+
     // 3. 祖先遮挡必须报错
+    hitMode = "ancestor-behind";
     await assert.rejects(
       () => assertNotObscured(page, menuLoc, "掉入父背景的菜单"),
       (err) => err instanceof UiInvariantError && err.rule === "occlusion"
@@ -439,5 +457,110 @@ test("auditPageUI 软收集多类违规并一次全量返回，截图目录隔�
     );
   } finally {
     fs.rmSync(tmpShotDir, { recursive: true, force: true });
+  }
+});
+
+test("v3.1 UI 探针增强：placeholder/aria-label 属性 i18n 检测与可见性缓存、gradient 背景提示", async () => {
+  const origDoc = globalThis.document;
+  const origNf = globalThis.NodeFilter;
+  const origGetCs = globalThis.getComputedStyle;
+  const origWin = globalThis.window;
+
+  try {
+    // 1. 属性 i18n 扫描（placeholder/aria-label/title）+ 隐藏控件忽略 + WeakMap 减少重复 getComputedStyle + checkAttributes:false 关闭
+    globalThis.NodeFilter = { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 };
+    let csCalls = 0;
+    const sharedSection = { tagName: "SECTION", parentElement: null, hasAttribute: () => false };
+    const visInput = {
+      tagName: "INPUT",
+      parentElement: sharedSection,
+      hasAttribute: () => false,
+      getAttribute: (k) => (k === "placeholder" ? "settings.input.placeholder" : null)
+    };
+    const visBtn = {
+      tagName: "BUTTON",
+      parentElement: sharedSection,
+      hasAttribute: () => false,
+      getAttribute: (k) => (k === "aria-label" ? "common.actions.save" : null)
+    };
+    const hiddenInput = {
+      tagName: "INPUT",
+      parentElement: sharedSection,
+      hasAttribute: (k) => k === "hidden",
+      getAttribute: (k) => (k === "placeholder" ? "settings.hidden.key" : null)
+    };
+
+    globalThis.getComputedStyle = () => {
+      csCalls += 1;
+      return { display: "block", visibility: "visible" };
+    };
+    globalThis.document = {
+      body: {
+        querySelectorAll: () => [visInput, visBtn, hiddenInput]
+      },
+      createTreeWalker: (_root, _show, filter) => {
+        const nodes = [{ nodeValue: "正常正文", parentElement: visBtn }];
+        let i = 0;
+        return {
+          nextNode() {
+            while (i < nodes.length) {
+              const cand = nodes[i++];
+              if (filter.acceptNode(cand) === 1) return cand;
+            }
+            return null;
+          }
+        };
+      }
+    };
+
+    const page = createEventMockPage();
+    await assert.rejects(
+      () => assertNoRawI18nKeys(page, "表单属性页", { prefixes: ["settings", "common"] }),
+      (err) =>
+        err instanceof UiInvariantError &&
+        err.message.includes("settings.input.placeholder") &&
+        err.message.includes("common.actions.save") &&
+        !err.message.includes("settings.hidden.key")
+    );
+    // sharedSection 仅需计算 1 次（被 visBtn/visInput 多次复用缓存命中）
+    assert.equal(csCalls <= 4, true, `getComputedStyle 应命中 WeakMap 缓存，实际调用 ${csCalls}`);
+
+    // checkAttributes: false 时忽略属性上的 key
+    await assertNoRawI18nKeys(page, "表单关闭属性检测", {
+      prefixes: ["settings", "common"],
+      checkAttributes: false
+    });
+
+    // 2. gradient backgroundImage 检测 + 失败附带人工复核提示
+    const gradCard = {
+      tagName: "DIV",
+      parentElement: null,
+      _cs: {
+        color: "rgb(255, 255, 255)",
+        backgroundColor: "rgba(0, 0, 0, 0)",
+        backgroundImage: "linear-gradient(90deg, #eee, #fff)",
+        opacity: "1",
+        fontSize: "14px",
+        fontWeight: "400"
+      }
+    };
+    globalThis.getComputedStyle = (el) => el._cs || { colorScheme: "light", color: "rgb(0,0,0)", backgroundColor: "rgb(255,255,255)", opacity: "1" };
+    globalThis.window = { matchMedia: () => ({ matches: false }) };
+    globalThis.document = { documentElement: { tagName: "HTML", _cs: { colorScheme: "light" } } };
+
+    const gradLoc = createMockLocator({ x: 0, y: 0, width: 100, height: 30 }, { handle: gradCard });
+    const gradRes = await measureElementContrast(page, gradLoc);
+    assert.equal(gradRes.hasBackgroundImage, true);
+    assert.equal(gradRes.passAA, false);
+
+    await assert.rejects(
+      () => assertElementContrastAA(page, gradLoc, "渐变徽章"),
+      (err) => err instanceof UiInvariantError && err.message.includes("background-image")
+    );
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.NodeFilter = origNf;
+    globalThis.getComputedStyle = origGetCs;
+    globalThis.window = origWin;
   }
 });

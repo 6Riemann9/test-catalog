@@ -1,4 +1,5 @@
 // @covers scripts/sync-catalog.mjs, scripts/lib/repo-detect.mjs, scripts/lib/markdown-table.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -76,7 +77,7 @@ test("sync-catalog.mjs 支持多行 JSDoc、Python、稳定哈希 ID，全清 TO
     assert.equal(valRes.status, 0, valRes.stdout + valRes.stderr);
     assert.equal(JSON.parse(valRes.stdout).catalog.totalCases, 6);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -168,7 +169,7 @@ test("v3.0 三轮盲审回归：多行模板/Python三引号伪标签防注入�
     assert.equal(md.includes("testPayment"), true);
     assert.equal(md.includes("add numbers"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -204,7 +205,7 @@ test("v3.0 六轮盲审回归：支持 Ruby RSpec 无括号 it \"...\" do 注解
     assert.equal(md.includes("TC-RB-02"), true);
     assert.equal(md.includes("退款幂等校验"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -236,6 +237,6 @@ test("v3.0 七轮盲审回归：支持 Python async def test_ 与 Kotlin suspend
     assert.equal(md.includes("TC-KT-SUSP"), true);
     assert.equal(md.includes("sync order"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });

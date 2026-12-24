@@ -1,4 +1,5 @@
 // @covers scripts/select-tests.mjs, scripts/lib/repo-detect.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -113,7 +114,7 @@ test("select-tests.mjs 修复重命名截断、@covers 边界、泛化 stem、�
       false
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -180,8 +181,8 @@ test("select-tests.mjs 正确优先调度 Cypress 命令并支持 --run 真执�
     );
     assert.equal(passRes.status, 0);
   } finally {
-    fs.rmSync(cyTmp, { recursive: true, force: true });
-    fs.rmSync(runTmp, { recursive: true, force: true });
+    rmTempDirSync(cyTmp);
+    rmTempDirSync(runTmp);
   }
 });
 
@@ -230,7 +231,7 @@ test("select-tests.mjs 正确生成 Python E2E (pytest) 与子目录 Go (go -C) 
       true
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -369,6 +370,6 @@ test("v3.1 选测解析加固：tsconfig paths 含 /* 不误清注释、副作�
     );
     assert.equal(goHit.selectedUnitTests.some((u) => u.file === "tests/checkout_test.go"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });

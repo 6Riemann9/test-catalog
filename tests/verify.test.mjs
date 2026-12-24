@@ -1,4 +1,5 @@
 // @covers scripts/verify.mjs, bin/test-catalog.mjs, test-catalog.config.schema.json
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -118,7 +119,7 @@ test("verify 复合门禁串联选测执行、假绿静态审计与 --mutate 增
     ]);
     assert.equal(emptyCode, 3);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });
 

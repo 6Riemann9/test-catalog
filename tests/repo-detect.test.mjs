@@ -1,4 +1,5 @@
 // @covers scripts/lib/repo-detect.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -27,7 +28,7 @@ test("detectPackageManager 与 formatPkgScriptCmd 识别 pnpm / yarn / bun / npm
     assert.equal(formatPkgScriptCmd("yarn", "apps/api", "test"), "yarn --cwd apps/api test");
     assert.equal(formatPkgScriptCmd("bun", "apps/cli", "check"), "bun --cwd apps/cli run check");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -94,7 +95,7 @@ test("classifyTestFiles 踢出 e2e 辅助文件，支持自定义 fixture 与 *.
     ]);
     assert.deepEqual(e2eSpecs, ["e2e/login.spec.ts", "tests/cart.cy.ts"]);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -149,7 +150,7 @@ test("detectRepoAssets 排除阻塞/改码脚本，识别 tsconfig/Svelte/子目
     assert.equal(recon.commands.l1l2Unit.includes("npm run revalidate-cache"), false);
     assert.equal(recon.commands.l3E2e.includes("npm run test:e2e:ui"), false);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -184,6 +185,6 @@ test("enumerateRepoFiles 精确排除已删除未暂存的 Git tracked 文件，
     assert.equal(recon.assets.unitTests.includes("src/deleted.test.ts"), false);
     assert.equal(recon.assets.unitTests.includes("src/big_mod.rs"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });

@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a defect, false positive/negative, or cross-platform issue
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and paste relevant CLI output or stack traces.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., Windows 11 / Ubuntu 24.04, Node v22.14.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+    validations:
+      required: true

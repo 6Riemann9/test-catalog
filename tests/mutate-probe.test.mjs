@@ -1,4 +1,5 @@
 // @covers scripts/lib/mutation-engine.mjs scripts/mutate-probe.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -142,7 +143,7 @@ test("runMutationProbe 验证干跑、基线失败阻断、弱测试淘汰、强
     assert.equal(strongRes.restoredVerified, true);
     assert.equal(Buffer.compare(fs.readFileSync(srcPath), originalBuf), 0);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -263,7 +264,7 @@ test("runMutationProbe 正确处理死循环超时 (TIMEOUT) 并过滤 COMPILE_E
     assert.equal(badCli.status, 1);
     assert.equal(Buffer.compare(fs.readFileSync(target), modifiedBuf), 0);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -308,7 +309,7 @@ test("v3.0 盲审回归：0变异拒绝判100%、无HEAD暂存--git-diff、BOM�
     assert.equal(rbMut.some((m) => m.original === "==="), false);
     assert.equal(rbMut.filter((m) => m.operator === "LOGICAL_FLIP").length, 1);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -480,8 +481,8 @@ test("v3.0 二轮盲审回归：excludePaths、仓外拦截、基线前互斥锁
       await new Promise((resolve) => child.once("close", resolve));
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
-    fs.rmSync(outsideTmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
+    rmTempDirSync(outsideTmp);
   }
 });
 
@@ -593,7 +594,7 @@ test("v3.0 三轮盲审回归：默认 minScore=60 阻断、--lines CLI、TSX/Ru
     });
     assert.equal(emptyArgRes.status, "PASS");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -735,7 +736,7 @@ test("v3.0 四轮盲审回归：Vitest/Chai AssertionError 计为 KILLED、GCC �
       else process.env.TC_PROBE_EXPECT = prevEnv;
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -839,7 +840,7 @@ test("v3.0 八轮盲审回归：Runtime Error: expected 判 KILLED、direct 路�
         const r = runMutationProbe({ repoDir: sub, targetPath: "mod.txt", run: false });
         assert.equal(r.recommendedNativeTool.command, expectedCmd);
       } finally {
-        fs.rmSync(sub, { recursive: true, force: true });
+        rmTempDirSync(sub);
       }
     };
     expectHint((d) => fs.writeFileSync(path.join(d, "go.mod"), "module example.com/app\n"), "gremlins unleash");
@@ -859,7 +860,7 @@ test("v3.0 八轮盲审回归：Runtime Error: expected 判 KILLED、direct 路�
         if (killErr?.code !== "ESRCH") throw killErr;
       }
     }
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -1041,6 +1042,6 @@ test("v3.1 变异探针回归：UNARY_NEGATE/ARITH_OP_FLIP/紧贴比较符、异
         if (killErr?.code !== "ESRCH") throw killErr;
       }
     }
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 60 });
+    rmTempDirSync(tmp);
   }
 });

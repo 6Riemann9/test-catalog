@@ -1,4 +1,5 @@
 // @covers resources/ui-invariants.ts
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -456,7 +457,7 @@ test("auditPageUI 软收集多类违规并一次全量返回，截图目录隔�
       ["horizontal-overflow", "viewport", "runtime-error"]
     );
   } finally {
-    fs.rmSync(tmpShotDir, { recursive: true, force: true });
+    rmTempDirSync(tmpShotDir);
   }
 });
 

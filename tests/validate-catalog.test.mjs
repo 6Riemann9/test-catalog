@@ -1,4 +1,5 @@
 // @covers scripts/validate-catalog.mjs, scripts/lib/scoring.mjs, scripts/lib/markdown-table.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -71,7 +72,7 @@ test("含 <script> 与 Promise<void> 正常通过；非表格区 {{TODO}}、中�
       true
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -141,7 +142,7 @@ test("签核单防绕过：备注伪造 a[x] 无效、全 N/A 禁止放行、--r
     assert.equal(passJson.signoff.passed, 1);
     assert.equal(passJson.signoff.releaseStatus, "SHIP");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -238,7 +239,7 @@ test("台账门禁堵漏：N/A 与无缺陷 Fail 判 INCOMPLETE、次要列 TODO
       true
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -283,7 +284,7 @@ test("v3.0 三轮盲审回归：多行最终结论、UTF-8 BOM 与 C++/PHP/Zig �
     assert.equal(errs.includes("OrderTest.php"), true);
     assert.equal(errs.includes("math_test.zig"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -330,7 +331,7 @@ test("v3.0 四轮盲审回归：签核单表格/代码块含最终结论不抢�
     assert.equal(shortJson.ledger.activeCounts.P0, 1);
     assert.equal(shortJson.ledger.gateDecision, "BLOCK");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -393,7 +394,7 @@ test("v3.0 五轮盲审回归：签核单末行附注含最终结论不退化 PE
     assert.equal(inlineFenceLedgerJson.ledger.activeCounts.P0, 1);
     assert.equal(inlineFenceLedgerJson.ledger.gateDecision, "BLOCK");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -420,7 +421,7 @@ test("v3.0 七轮盲审回归：测试目录引用 ../../outside.md 越出仓库
     const errText = JSON.parse(escRes.stdout).errors.join("\n");
     assert.equal(errText.includes("越出仓库根目录边界"), true);
   } finally {
-    fs.rmSync(outer, { recursive: true, force: true });
+    rmTempDirSync(outer);
   }
 });
 
@@ -474,7 +475,7 @@ test("v3.0 八轮盲审回归：仓库内指向仓外的符号/Junction 链接�
     assert.equal(nestedErrText.includes("越出仓库根目录边界"), true);
     assert.equal(nestedErrText.includes("引用路径不存在"), false);
   } finally {
-    fs.rmSync(outer, { recursive: true, force: true });
+    rmTempDirSync(outer);
   }
 });
 
@@ -534,6 +535,6 @@ test("v3.1 台账校验加固：卡片内嵌表格不提前截断实证标签、
     assert.equal(typeof validateCatalogFile, "function");
     assert.equal(typeof validateSignoffFile, "function");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });

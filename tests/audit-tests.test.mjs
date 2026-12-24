@@ -1,4 +1,5 @@
 // @covers scripts/lib/test-auditor.mjs scripts/audit-tests.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -99,7 +100,7 @@ test("auditTestFiles 精准检出 FG01–FG07 假绿模式且字符串夹具零�
     const cleanFindings = res.findings.filter((f) => f.file === "tests/clean_fixture.test.ts");
     assert.deepEqual(cleanFindings, []);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -135,7 +136,7 @@ test("auditTestFiles 支持 Python/Go/Rust 并统计透明豁免计数", () => {
     assert.equal(rules.includes("FG03"), true);
     assert.equal(rules.includes("FG07"), false);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -171,7 +172,7 @@ test("audit-tests.mjs CLI 支持 --target 单点源码定位且在仓库自身 -
     assert.equal(selfParsed.warnings, 0);
     assert.equal(selfParsed.ignoredCount, 0);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -233,7 +234,7 @@ test("v3.0 盲审回归：Go 空测试、孤立 expect、assertIsNotNone(FG06)�
     // hard wait 触发 FG07 warn
     assert.equal(byFile("both_fg07.test.ts").includes("FG07"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -335,7 +336,7 @@ test("v3.0 二轮盲审回归：嵌套 expect/多参弱断言/Dart 二元/PHP Pe
     assert.equal(res.ignoredCount, 0);
     assert.deepEqual(byFile("fake_ignore.test.js"), ["FG01"]);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -436,7 +437,7 @@ test("v3.0 三轮盲审回归：裸 assert/should_panic/assertFailsWith/refute �
     );
     assert.deepEqual(byFile("biz_retries_data.test.ts"), []);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -520,7 +521,7 @@ test("v3.0 四轮盲审回归：test.describe 隔离 FakeTimers、expect.poll/so
     assert.equal(parsedTargetAudit.scannedFiles, 1);
     assert.equal(parsedTargetAudit.findings.length, 0);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -587,7 +588,7 @@ test("v3.0 五轮盲审回归：Rust 跨块隔离/debug_assert_eq!、块级 retr
     assert.deepEqual(res.findings.filter((x) => x.file === "arrow_regex.test.ts"), []);
     assert.deepEqual(res.findings.filter((x) => x.file === "cpp_sep_test.cpp"), []);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -626,7 +627,7 @@ test("v3.0 六轮盲审回归：Swift #expect/#require、C# 泛型 Assert.Throws
     assert.equal(res.errors, 0);
     assert.equal(res.scannedTests, 6);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -767,7 +768,7 @@ test("v3.0 七轮盲审回归：AVA t.*/truthy、Go TestMain、Prettier 跨行 e
     assert.equal(cliChangedJson.scannedFiles, 1);
     assert.equal(cliChangedJson.errors, 0);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -839,7 +840,7 @@ test("方案 A 分层治理：Tier 1 默认 --strict 阻断 (error)，Tier 2 默
     assert.equal(mixed.warnings, 2);
     assert.deepEqual(mixed.tierSummary, { tier1Files: 1, tier2Files: 1, tier1Errors: 1, tier2Warnings: 2 });
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -861,7 +862,7 @@ test("v3.0 八轮盲审回归：Python assert 消息字符串与右值掩码碰�
     assert.equal(res.findings[0].rule, "FG02");
     assert.equal(res.findings[0].testName, "test_true_tautology_with_msg");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -930,7 +931,7 @@ test("v3.0 九轮盲审回归：Python 行尾注释/分号/括号永真断言必
     assert.equal(jsFindings.length, 1);
     assert.equal(jsFindings[0].rule, "FG02");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -1040,6 +1041,6 @@ test("v3.1 审计回归：条件 skip 仍审主体、嵌套测试断言隔离、
     assert.equal(Array.isArray(sarif.runs), true);
     assert.equal(sarif.runs[0].results.some((r) => r.ruleId === "FG07"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });

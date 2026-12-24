@@ -1,4 +1,5 @@
 // @covers scripts/scaffold-catalog.mjs, scripts/lib/repo-detect.mjs, templates
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -75,7 +76,7 @@ test("scaffold-catalog.mjs 支持 --json、minimal/full 模式，生成业务仓
     });
     assert.notEqual(fs.readFileSync(path.join(minOutDir, "TEST-CATALOG.md"), "utf8"), "# KEEP_ME\n");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -98,6 +99,6 @@ test("v3.0 六轮盲审回归：--name 含 $& / $$ 特殊替换序列时按字�
     assert.equal(signoffMd.includes(`\`${specialName}\``), true);
     assert.equal(ledgerMd.includes(`\`${specialName}\``), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });

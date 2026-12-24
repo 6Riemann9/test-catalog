@@ -1,4 +1,5 @@
 // @covers scripts/blind-audit.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -44,7 +45,7 @@ test("generateBlindAuditPacket 生成带行号源码、红旗与隔离盲审材�
     assert.equal(packet.markdown.includes("FG01"), true);
     assert.equal(packet.markdown.includes("SECRET_AUTHOR_EXCUSE_DO_NOT_LEAK"), false);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -302,7 +303,7 @@ test("verifyBlindAuditReport 严格拦截缺分数、空泛 P1 无行号、低�
       assert.equal(packet.testFiles.includes("tests/foo.test.mjs"), true);
       assert.equal(packet.testFiles.includes("tests/bar.test.mjs"), false);
     } finally {
-      fs.rmSync(targetRepo, { recursive: true, force: true });
+      rmTempDirSync(targetRepo);
     }
 
     // 五轮回归：行内自闭合 ```inline_fence``` 绝不触发围栏吞掉开放 P0；表格零计数行 | P0 | 0 | 与 (L10-L20) 写法准确解析
@@ -391,7 +392,7 @@ test("verifyBlindAuditReport 严格拦截缺分数、空泛 P1 无行号、低�
       assert.equal(fencePacket.markdown.includes("````text"), true);
       assert.equal(fencePacket.markdown.includes("````\n"), true);
     } finally {
-      fs.rmSync(fenceRepo, { recursive: true, force: true });
+      rmTempDirSync(fenceRepo);
     }
 
     // 七轮回归：表格含反引号 `FIXED` 不误判开放 P0；仅有 `obj.length` 伪路径时拦截 missing_audited_files
@@ -432,7 +433,7 @@ test("verifyBlindAuditReport 严格拦截缺分数、空泛 P1 无行号、低�
     assert.equal(fakePropRes.status, "FAIL");
     assert.equal(fakePropRes.errors.some((e) => e.code === "missing_audited_files"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -518,7 +519,7 @@ test("v3.0 八轮盲审回归：tier2Mode 透传、Rust 内联测试保留源码
     assert.equal(realRes.openCounts.P0, 2);
     assert.equal(realRes.openCounts.P1, 1);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -603,6 +604,6 @@ test("v3.1 盲审加固：禁止跨行借用兄弟行证据、--verify --repo �
     assert.equal(pkt.truncatedFiles, 2);
     assert.equal(pkt.testAudit.errors >= 1, true, "截断至前 2 个快照文件时，第 3 个关联测试 t3 仍应被 auditTestFiles 检出 FG01");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });

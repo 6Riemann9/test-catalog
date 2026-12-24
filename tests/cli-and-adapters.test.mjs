@@ -1,4 +1,5 @@
 // @covers bin/test-catalog.mjs scripts/doctor.mjs scripts/lib/config-loader.mjs scripts/lib/test-selector.mjs scripts/lib/repo-detect.mjs
+import { rmTempDirSync } from "./helpers/fs-cleanup.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -161,7 +162,7 @@ test("repo-detect 与 select-tests 支持 PHP/Ruby/Bun/Java/C#/uv 与非 Git --t
     assert.equal(docOut.supportTiers.tier2.includes("Zig"), true);
     assert.equal(docOut.tier2NativeHints.some((h) => h.stack === "PHP" && h.tool.includes("Infection")), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -246,7 +247,7 @@ test("v3.0 盲审回归：Monorepo 子包/Gradle/纯 Dart/BOM 配置与 POSIX $i
     );
     assert.equal(runReal.status, 0, runReal.stdout + runReal.stderr);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -354,10 +355,10 @@ test("v3.0 二轮盲审回归：Monorepo 根 jest + 子 vitest、Swift 混栈不
       assert.equal(parsed.suggestedCommands.includes("node --test tests/noisy.test.mjs"), true);
       assert.equal(runJson.stderr.includes("NOISE_ON_STDOUT"), true);
     } finally {
-      fs.rmSync(jsonTmp, { recursive: true, force: true });
+      rmTempDirSync(jsonTmp);
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -452,7 +453,7 @@ test("v3.0 三轮盲审回归：{{files}} 适配器 T1/T2 生效、AND 匹配、
     const scaffoldMd = fs.readFileSync(path.join(docsOut, "TEST-CATALOG.md"), "utf8");
     assert.equal(scaffoldMd.includes("vitest run a_pay_test.go"), false);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -569,7 +570,7 @@ test("v3.0 四轮盲审回归：src/main.rs 用 --bins、三引号/模板伪 cov
     );
     assert.equal(robotDoc.supportTiers.tier2.includes("RobotE2E"), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -617,7 +618,7 @@ test("v3.0 八轮盲审回归：纯 JS/Vitest/Jest/Mocha/AVA 归入 Tier 1、Doc
     );
     assert.equal(extRun.status, 0, extRun.stdout + extRun.stderr);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
 
@@ -669,6 +670,6 @@ test("v3.0 九轮盲审回归：根目录 Yarn runner、Rust mod.rs/common 模�
     assert.equal(docOut.tier2NativeHints.some((h) => h.stack === "PHP" && h.tool.includes("Infection")), true);
     assert.equal(docOut.tier2NativeHints.some((h) => h.stack.includes("Zig") && h.tool.includes("staticCommand")), true);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmTempDirSync(tmp);
   }
 });
